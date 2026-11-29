@@ -541,6 +541,16 @@ func (s *s3srv) putObject(w http.ResponseWriter, r *http.Request, bucket, key st
 	if !canSee(u, owner) {
 		return errS3("NoSuchBucket", "bucket does not exist", http.StatusNotFound)
 	}
+	// Fail fast when the key is taken (issue #59): say 409 on the
+	// request HEADERS, before ingesting one body byte, instead of
+	// buffering the whole object only to reject it at the end. A client
+	// that retries 5x (s3cmd does) otherwise pays the full transfer
+	// again per attempt. The post-ingest check below stays as the race
+	// fallback; getObjectIn filters by visibility, so a hidden object
+	// still falls through to it.
+	if _, err := getObjectIn(s.db, bucket, key); err == nil {
+		return errS3("OperationAborted", "key exists (v0 has no overwrite)", http.StatusConflict)
+	}
 	// The bucket's bound pool decides which tape set archives this object.
 	pool, err := bucketPool(s.db, bucket)
 	if err != nil {
