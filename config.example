@@ -71,6 +71,13 @@ buffer = /var/lib/tapeberg
 # one day share the catalog.
 #stale_job_minutes = 30
 
+# A tape with less than this percent of FREE capacity counts as "full
+# enough": pickTape skips it for new writes unless nothing else fits.
+# Keeps the manual changer from being asked to swap tapes for the last
+# dribble (written_bytes drifts a few percent from real media anyway).
+# 0 disables the floor.
+#tape_full_floor_pct = 5
+
 # ---- S3 endpoint (`tapeberg s3`) --------------------------------------
 # Listen address (a positional argument on the command line overrides).
 #s3_listen = :7333

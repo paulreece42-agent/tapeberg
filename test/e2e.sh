@@ -388,4 +388,37 @@ refuses "$BIN" get e2e-alt2                                        # not in the 
 "$BIN" rm e2e-alt2 --bucket e2e-alt >/dev/null || fail "rm e2e-alt2"
 echo "--bucket: per-bucket keys, bucket's pool decides, hints and rm scoped to the bucket"
 
+say "pickTape skips 'full enough' tapes unless nothing else fits (issue #58)"
+# Snapshot then surgically rewrite written_bytes; restore at the end so
+# later expectations (and any rerun) see original values.
+$PSQL -c "CREATE TABLE ff_floor_backup AS SELECT barcode, written_bytes, state, is_cleaning FROM tapes" >/dev/null || fail "ff: backup table"
+# TB0001L5: 2MB free on a ~96MiB cart => below the 5% floor => "full enough".
+$PSQL -c "UPDATE tapes SET state='active', is_cleaning=false, written_bytes = capacity_bytes - 2097152 WHERE barcode='TB0001L5'" >/dev/null
+# TB0002L5: comfortably floor-eligible (and nearly empty).
+$PSQL -c "UPDATE tapes SET state='active', is_cleaning=false, written_bytes = 1048576 WHERE barcode='TB0002L5'" >/dev/null
+printf 'floor-a-bytes' > "$WORK/floora"
+head -c 1048576 /dev/urandom > "$WORK/floorb"
+"$BIN" ingest "$WORK/floora" e2e-floor1 >/dev/null || fail "ff: ingest e2e-floor1"
+"$BIN" worker >/dev/null || fail "ff: worker pass for e2e-floor1"
+FT=$($PSQL -c "SELECT t.barcode FROM archive_requests r JOIN tapes t ON t.id=r.tape_id JOIN objects o ON o.id=r.object_id WHERE o.key='e2e-floor1' ORDER BY r.id DESC LIMIT 1")
+[ -n "$FT" ] || fail "ff: e2e-floor1 never landed on a tape"
+[ "$FT" != "TB0001L5" ] || fail "ff: e2e-floor1 was written to the 'full enough' tape TB0001L5 — the floor did not exclude it"
+echo "floor: e2e-floor1 went to $FT, skipping full-enough TB0001L5"
+# Fallback leg: leave EVERY active vtl tape 1MB free (below the floor)
+# and queue a 1MB object — the floor must lift rather than stall, and
+# the least-written fit gets the job (pool still drains).
+$PSQL -c "UPDATE tapes SET written_bytes = capacity_bytes - 1048576 WHERE pool_id=(SELECT id FROM tape_pools WHERE name='vtl') AND state='active'" >/dev/null
+"$BIN" ingest "$WORK/floorb" e2e-floor2 >/dev/null || fail "ff: ingest e2e-floor2"
+"$BIN" worker >/dev/null || fail "ff: worker pass for e2e-floor2"
+FST=$($PSQL -c "SELECT r.state || ':' || COALESCE(t.barcode,'NULL') FROM archive_requests r JOIN objects o ON o.id=r.object_id LEFT JOIN tapes t ON t.id=r.tape_id WHERE o.key='e2e-floor2' ORDER BY r.id DESC LIMIT 1")
+case "$FST" in
+  written:*) ;;
+  *) fail "ff: floor fallback should still queue e2e-floor2 onto a tape (got '$FST')" ;;
+esac
+echo "floor fallback: e2e-floor2 landed on $FST with every tape below the floor"
+$PSQL -c "UPDATE tapes t SET written_bytes = b.written_bytes, state = b.state, is_cleaning = b.is_cleaning FROM ff_floor_backup b WHERE b.barcode = t.barcode" >/dev/null
+$PSQL -c "DROP TABLE ff_floor_backup" >/dev/null
+rm -f "$WORK/floora" "$WORK/floorb"
+echo "written_bytes snapshot restored"
+
 printf '\nE2E PASS — all basic functions verified\n'
