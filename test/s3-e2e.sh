@@ -649,6 +649,27 @@ cat "$WORK/ecp1b" "$WORK/ecp2" > "$WORK/ecmpu-want"
 cmp "$WORK/ecmpu-want" "$WORK/ecmpu-out" || fail "EC multipart after part re-upload restores WRONG bytes — stale shard verifiers survived (issue #34)"
 echo "re-uploaded EC part: verifiers reset, restore byte-identical"
 
+say "PUT fail-fast: existing key must 409 on the headers, not after the body (issue #59)"
+# Fixture isolation: a fresh key, created and used ONLY by this section
+# (earlier sections mutate dir/sub/file.txt — tombstone + user-rm).
+echo pair-content > "$WORK/pair-tiny"
+$AWS s3api put-object --bucket s3e2e-keys --key failfast/pair.txt --body "$WORK/pair-tiny" >/dev/null || fail "fail-fast: failed to create the key"
+# Slow re-PUT of the SAME key: a 40MB file paced by curl itself
+# (--limit-rate, ~28s to send; no feeder pipe to clean up), so the
+# NEW code answers 409 long before the body can finish. OLD code
+# drained the body before answering, so --max-time 12 fires first and
+# no 409 can arrive in time (expect100: the server either 409s now or
+# 100-continues us into the drain).
+dd if=/dev/zero of="$WORK/pair-big" bs=1M count=40 status=none
+CODE59=$("${SIGCURL[@]}" --max-time 12 -H 'Expect: 100-continue' --limit-rate 1500000 -o /dev/null -w '%{http_code}' -X PUT -T "$WORK/pair-big" "http://$S3L/s3e2e-keys/failfast/pair.txt") || true
+echo "marker: slow-body PUT returned '$CODE59'" >&2
+[ "$CODE59" = 409 ] || fail "fail-fast PUT over an existing key: HTTP ${CODE59:-none}, want 409 while the ~28s paced body was still uploading (old code drained the body first)"
+# The surviving object must be untouched by the rejected upload.
+$AWS s3api get-object --bucket s3e2e-keys --key failfast/pair.txt "$WORK/pair-out" >/dev/null || fail "fail-fast: get of the surviving object failed"
+cmp -s "$WORK/pair-out" "$WORK/pair-tiny" || fail "slow-body PUT over an existing key clobbered the object's bytes"
+rm -f "$WORK/pair-tiny" "$WORK/pair-out" "$WORK/pair-big"
+echo "fail-fast 409 on existing key: answered during body upload, object untouched"
+
 kill $SRV_PID 2>/dev/null || true
 SRV_PID=""
 printf '\nS3 E2E PASS — Glacier wire contract verified via awscli\n'
