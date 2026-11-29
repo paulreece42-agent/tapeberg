@@ -332,15 +332,27 @@ func pendingArchives(db *sql.DB, pool string) ([]ArchiveReq, error) {
 }
 
 // pickTapeExcluding is pickTape minus one tape (the repack source).
-func pickTapeExcluding(db *sql.DB, pool string, size int64, exclude int64) (*Tape, error) {
+func pickTapeExcluding(db *sql.DB, pool string, size int64, exclude int64, fullFloorPct int) (*Tape, error) {
 	q := `SELECT t.id, t.barcode, t.capacity_bytes, t.written_bytes
 		FROM tapes t JOIN tape_pools p ON p.id = t.pool_id
 		WHERE p.name = $2 AND t.state = 'active' AND NOT t.is_cleaning
 		  AND t.id != $3 AND t.written_bytes + $1 <= t.capacity_bytes
+		  AND ($4 <= 0 OR t.capacity_bytes - t.written_bytes >= t.capacity_bytes * $4 / 100)
 		ORDER BY t.written_bytes DESC, t.id ASC LIMIT 1`
 	t := &Tape{}
-	err := db.QueryRow(q, size, pool, exclude).
+	err := db.QueryRow(q, size, pool, exclude, fullFloorPct).
 		Scan(&t.ID, &t.Barcode, &t.CapacityBytes, &t.WrittenBytes)
+	if errors.Is(err, sql.ErrNoRows) {
+		// Every tape is full-enough (or nothing fits): fall back to the
+		// least-written one without the floor and let the drive's EOM
+		// be the judge — a shrinking pool must still drain (issue #58).
+		err = db.QueryRow(`SELECT t.id, t.barcode, t.capacity_bytes, t.written_bytes
+			FROM tapes t JOIN tape_pools p ON p.id = t.pool_id
+			WHERE p.name = $2 AND t.state = 'active' AND NOT t.is_cleaning
+			  AND t.id != $3 AND t.written_bytes + $1 <= t.capacity_bytes
+			ORDER BY t.written_bytes ASC, t.id ASC LIMIT 1`, size, pool, exclude).
+			Scan(&t.ID, &t.Barcode, &t.CapacityBytes, &t.WrittenBytes)
+	}
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, fmt.Errorf("no active tape in pool %q fits %d bytes: %w", pool, size, ErrNotFound)
 	}
@@ -357,20 +369,31 @@ type Tape struct {
 // pickTape chooses, from the configured pool, the most-written active
 // tape that nominally still fits the object (fills tapes in sequence,
 // CTA-style); ties break to the lowest tape id so the fill order is
-// deterministic; falls back to the least-written one and lets the
-// drive's EOM be the judge. Pool isolation keeps one rig's tapes (e.g.
-// an mhvtl dev library) invisible to another's worker.
-func pickTape(db *sql.DB, pool string, size int64) (*Tape, error) {
+// deterministic. Tapes past fullFloorPct of FREE capacity (default 5%)
+// count as "full enough" and are skipped for new writes (issue #58) —
+// on a manual changer topping off the last 2% costs a human tape dance
+// for nothing, and written_bytes drifts a few percent from real media
+// anyway. When nothing floor-eligible fits, the floor is lifted: the
+// least-written tape gets the job (fallback, drive's EOM is the
+// judge) so a shrinking pool still drains. Pool isolation keeps one
+// rig's tapes (e.g. an mhvtl dev library) invisible to another's
+// worker.
+func pickTape(db *sql.DB, pool string, size int64, fullFloorPct int) (*Tape, error) {
 	q := `SELECT t.id, t.barcode, t.capacity_bytes, t.written_bytes
 		FROM tapes t JOIN tape_pools p ON p.id = t.pool_id
 		WHERE p.name = $2 AND t.state = 'active' AND NOT t.is_cleaning
 		  AND t.written_bytes + $1 <= t.capacity_bytes
+		  AND ($3 <= 0 OR t.capacity_bytes - t.written_bytes >= t.capacity_bytes * $3 / 100)
 		ORDER BY t.written_bytes %s, t.id ASC LIMIT 1`
 	t := &Tape{}
-	err := db.QueryRow(fmt.Sprintf(q, "DESC"), size, pool).
+	err := db.QueryRow(fmt.Sprintf(q, "DESC"), size, pool, fullFloorPct).
 		Scan(&t.ID, &t.Barcode, &t.CapacityBytes, &t.WrittenBytes)
 	if errors.Is(err, sql.ErrNoRows) {
-		err = db.QueryRow(fmt.Sprintf(q, "ASC"), size, pool).
+		err = db.QueryRow(`SELECT t.id, t.barcode, t.capacity_bytes, t.written_bytes
+			FROM tapes t JOIN tape_pools p ON p.id = t.pool_id
+			WHERE p.name = $2 AND t.state = 'active' AND NOT t.is_cleaning
+			  AND t.written_bytes + $1 <= t.capacity_bytes
+			ORDER BY t.written_bytes ASC, t.id ASC LIMIT 1`, size, pool).
 			Scan(&t.ID, &t.Barcode, &t.CapacityBytes, &t.WrittenBytes)
 	}
 	if errors.Is(err, sql.ErrNoRows) {
