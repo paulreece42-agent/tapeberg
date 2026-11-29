@@ -206,6 +206,11 @@ type ManualChanger struct {
 	AckDir string
 	Drive  string
 	Notify *Notifier // optional: ping a human when their hands are needed
+
+	// confirmPoll / confirmWindow shape the MAM-unavailable confirm
+	// loop in Load (defaults 30s / 1h); tests shorten both.
+	confirmPoll   time.Duration
+	confirmWindow time.Duration
 }
 
 // notify pings the human on every configured channel (best effort).
@@ -240,6 +245,10 @@ func (m *ManualChanger) waitAck(want string) error {
 	return fmt.Errorf("no manual-changer ack for %q within an hour — giving up", want)
 }
 
+// readBarcode is the drive-MAM reader the changer's load verification
+// goes through; a package var so tests can stand in for the drive.
+var readBarcode = readDriveBarcode
+
 // tapeLoaded reports whether a tape sits in the drive (mt status: the
 // DR_OPEN bit means empty/door-open; a loaded tape reports ONLINE).
 func (m *ManualChanger) tapeLoaded() bool {
@@ -263,7 +272,7 @@ func (m *ManualChanger) Load(barcode string) error {
 	// Ask the DRIVE, not the catalog: LTO cartridges report their own
 	// barcode via READ ATTRIBUTE (MAM 0x0806), so we know exactly which
 	// tape is loaded. Same tape = no swap, no ping, no prompt.
-	if cur := readDriveBarcode(m.Drive); cur == barcode {
+	if cur := readBarcode(m.Drive); cur == barcode {
 		fmt.Fprintf(os.Stderr, "MANUAL CHANGER: drive reports %s already loaded — no swap needed\n", cur)
 		return nil
 	} else if cur != "" {
@@ -291,15 +300,62 @@ Insert tape %s into the drive, then acknowledge:
 		return err
 	}
 	// The drive verifies the human put in the RIGHT tape.
-	switch after := readDriveBarcode(m.Drive); {
-	case after == barcode:
-		fmt.Fprintf(os.Stderr, "MANUAL CHANGER: drive confirms %s loaded\n", barcode)
-	case after == "":
-		fmt.Fprintf(os.Stderr, "MANUAL CHANGER: warning — cannot read loaded barcode (MAM unavailable); proceeding on trust\n")
-	default:
-		return fmt.Errorf("wrong tape loaded: drive reports %s, wanted %s — remove it and re-run", after, barcode)
+	return m.confirmLoaded(barcode)
+}
+
+// confirmLoaded verifies the requested tape is actually the one in the
+// drive after the operator acks the load. The MAM read is the only
+// automatic proof; when it cannot be read (unreadable cartridge
+// memory, non-LTO cart, transient drive state), the changer NEVER
+// proceeds on trust (issue #57 — a mis-load with a dead MAM would
+// write this job to the wrong medium silently, the exact scenario the
+// drive-verify step exists to prevent). It re-reads the MAM every
+// confirmPoll (default 30s) and additionally accepts a FRESH
+// `tapeberg ack <barcode>` as the operator's explicit, repeated
+// confirmation that their hands put in the right tape; an operator
+// recovery path (cart reseated, CM comes back) is picked up on the
+// next read. Silence for confirmWindow (default 1h) gives up without
+// writing anything.
+func (m *ManualChanger) confirmLoaded(barcode string) error {
+	poll, window := m.confirmPoll, m.confirmWindow
+	if poll <= 0 {
+		poll = 30 * time.Second
 	}
-	return nil
+	if window <= 0 {
+		window = time.Hour
+	}
+	for {
+		switch after := readBarcode(m.Drive); {
+		case after == barcode:
+			fmt.Fprintf(os.Stderr, "MANUAL CHANGER: drive confirms %s loaded\n", barcode)
+			return nil
+		case after == "":
+			// Loud confirm loop, not trust (issue #57).
+		default:
+			return fmt.Errorf("wrong tape loaded: drive reports %s, wanted %s — remove it and re-run", after, barcode)
+		}
+		fmt.Fprintf(os.Stderr, `MANUAL CHANGER: warning — cannot read loaded barcode (MAM unavailable)
+MANUAL CHANGER: confirming %s is in %s needs either a repaired MAM read or a fresh 'tapeberg ack %s'
+MANUAL CHANGER: wrong tape? eject and load %s — re-polling every %s, giving up in %s
+`, barcode, m.Drive, barcode, barcode, poll, window)
+		m.notify(fmt.Sprintf("🧊 Tapeberg: MAM unreadable in %s — confirm %s with 'tapeberg ack %s' (wrong tape = eject), or it gives up in %s", m.Drive, barcode, barcode, window))
+		deadline := time.Now().Add(window)
+		for time.Now().Before(deadline) {
+			time.Sleep(poll)
+			if r := readBarcode(m.Drive); r != "" {
+				break // outer loop re-evaluates: match, wrong tape, or still unreadable
+			}
+			if b, err := os.ReadFile(m.AckDir + "/" + ackFile); err == nil && strings.TrimSpace(string(b)) == barcode {
+				os.Remove(m.AckDir + "/" + ackFile)
+				os.Remove(m.AckDir + "/" + promptFile)
+				fmt.Fprintf(os.Stderr, "MANUAL CHANGER: operator re-acked %s while MAM unreadable — proceeding (explicit repeated confirmation, issue #57)\n", barcode)
+				return nil
+			}
+		}
+		if time.Now().After(deadline) {
+			return fmt.Errorf("cannot read loaded barcode for %s (MAM unavailable) and no fresh 'tapeberg ack %s' within %s — giving up", barcode, barcode, window)
+		}
+	}
 }
 
 func (m *ManualChanger) Unload() error {
