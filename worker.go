@@ -34,9 +34,14 @@ type Config struct {
 	Auth        string // auth backend: builtin (default), ldap/ad later
 	// RepackThreshold is the dead-bytes percentage that makes the
 	// worker rewrite a tape (CTA-style repack). 0 disables.
-	// RepackThreshold is the dead-bytes percentage that makes the
-	// worker rewrite a tape (CTA-style repack). 0 disables.
 	RepackThreshold int
+	// TapeFullFloorPct: a tape with less than this percent of FREE
+	// capacity counts as "full enough" and pickTape skips it for new
+	// writes (unless nothing else fits — the floor is lifted rather
+	// than stalling). Tops off near-full tapes cost a manual-changer
+	// human a swap for the last dribble, and written_bytes drifts a
+	// few percent from real media (issue #58). 0 disables the floor.
+	TapeFullFloorPct int
 	// StaleJobMinutes: in-flight jobs (archive 'assigned', retrieve
 	// 'restoring') whose assigned_at is older than this are reaped back
 	// to 'pending' at worker startup — a dead worker's rows would only
@@ -204,7 +209,7 @@ func archiveOne(db *sql.DB, cfg Config, ch Changer, req *ArchiveReq) error {
 		return ecArchive(db, cfg, ch, req, ec)
 	}
 	for try := 0; try < 8; try++ {
-		tape, err := pickTape(db, cfg.Pool, req.Size)
+		tape, err := pickTape(db, cfg.Pool, req.Size, cfg.TapeFullFloorPct)
 		if err != nil {
 			// Out of tape space: leave pending for a future pass with
 			// more media instead of failing permanently (issue #40).
@@ -681,7 +686,7 @@ func repackOneFile(db *sql.DB, cfg Config, ch Changer, srcTape int64, f *LiveTap
 		if f.ShardNumber >= 0 {
 			tape, err = pickShardTarget(db, cfg.Pool, f.Size, []int64{srcTape}, f.ObjectID, f.PartNumber)
 		} else {
-			tape, err = pickTapeExcluding(db, cfg.Pool, f.Size, srcTape)
+			tape, err = pickTapeExcluding(db, cfg.Pool, f.Size, srcTape, cfg.TapeFullFloorPct)
 		}
 		if err != nil {
 			return err
