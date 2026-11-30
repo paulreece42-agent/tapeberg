@@ -42,6 +42,11 @@ type Config struct {
 	// human a swap for the last dribble, and written_bytes drifts a
 	// few percent from real media (issue #58). 0 disables the floor.
 	TapeFullFloorPct int
+	// BufferMaxPct: refuse uploads once the staging filesystem is this
+	// many percent full (issue #66) — 507 InsufficientStorage on the
+	// headers, so clients back off instead of filling the disk while
+	// the worker waits on a tape. 0 disables the ceiling.
+	BufferMaxPct int
 	// StaleJobMinutes: in-flight jobs (archive 'assigned', retrieve
 	// 'restoring') whose assigned_at is older than this are reaped back
 	// to 'pending' at worker startup — a dead worker's rows would only

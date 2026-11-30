@@ -558,6 +558,12 @@ func (s *s3srv) putObject(w http.ResponseWriter, r *http.Request, bucket, key st
 	}
 	obj, err := ingestStream(s.db, s.cfg, bucket, key, requestBody(r), pool, u.ID)
 	if err != nil {
+		if errors.Is(err, ErrBufferFull) {
+			// 507 on the headers, before the body drains (issue #66):
+			// a 5xx makes s3cmd/rclone back off and retry on their own
+			// until the worker drains the buffer.
+			return errS3("InsufficientStorage", err.Error(), http.StatusInsufficientStorage)
+		}
 		if strings.Contains(err.Error(), "already exists") {
 			return errS3("OperationAborted", "key exists (v0 has no overwrite)", http.StatusConflict)
 		}
@@ -902,6 +908,9 @@ func (s *s3srv) putPart(w http.ResponseWriter, r *http.Request, bucket, key stri
 	}
 	if err := os.MkdirAll(s.cfg.BufferDir, 0o755); err != nil {
 		return err
+	}
+	if err := bufferFull(s.cfg.BufferDir, s.cfg.BufferMaxPct); err != nil {
+		return errS3("InsufficientStorage", err.Error(), http.StatusInsufficientStorage)
 	}
 	// Stage via CreateTemp with O_EXCL semantics (issue #38): the old
 	// deterministic part-<obj>-<n> path opened with os.Create — truncate

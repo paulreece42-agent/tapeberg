@@ -244,7 +244,9 @@ echo "manual-changer restore verified (prompt -> ack -> restore byte-identical)"
 unset TAPEBERG_CHANGER TAPEBERG_ACK_DIR
 
 say "tapeberg status"
-TAPEBERG_CHANGER=robot "$BIN" status
+TAPEBERG_CHANGER=robot "$BIN" status | tee "$WORK/status-out" >/dev/null
+grep -Eq '^buffer: [0-9.]+/[0-9.]+ GiB \([0-9]+% used, upload ceiling [0-9]+%\)' "$WORK/status-out" \
+  || fail "status should report buffer usage with the upload ceiling (issue #66): $(cat "$WORK/status-out" | tail -3)"
 
 say "rm: soft delete from the CLI"
 head -c 1048576 /dev/urandom > "$WORK/rm-test"

@@ -90,6 +90,7 @@ mtx -f $CH unload <slot> 0   # repeat for 1, 2, …
 | `PART_MAX_BYTES` | `5368709120` (5 GiB) | Largest accepted part, rejected per UploadPart. |
 | `STALE_JOB_MINUTES` | `30` | In-flight jobs (archives `assigned`, restores `restoring`) whose `assigned_at` is older than this are reaped back to `pending` at worker startup, which then redoes them in the same pass. Recovers a worker killed mid-job without manual SQL; `0` reaps any in-flight row (single-worker rigs). |
 | `TAPE_FULL_FLOOR_PCT` | `5` | Percent of a tape's capacity that must remain FREE for pickTape to hand it new writes; below that the tape counts as "full enough" and is skipped unless nothing else fits (manual changers shouldn't be asked to swap tapes for the last dribble, and `written_bytes` drifts a few percent from real media). `0` disables the floor. |
+| `BUFFER_MAX_PCT` | `90` | Refuse uploads (S3: `507 InsufficientStorage`, answered on the request headers before the body drains) once the filesystem the staging buffer lives on is this percent full — a worker wedged on a full tape must not turn arriving uploads into a full disk. Clients back off and retry on their own until the buffer drains. `0` disables the ceiling. |
 
 ## S3 endpoint
 
