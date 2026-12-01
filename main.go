@@ -28,6 +28,7 @@ const usageText = `tapeberg — a personal Glacier on your own tape
 
 usage:
   tapeberg ingest <src-path> [key] [--bucket B]   stage a file for archival into B's pool (default bucket: tapeberg)
+  tapeberg backup-catalog           pg_dump the catalog to tape (plain + custom in one tar); prints tool-less recovery instructions
   tapeberg restore <key> [days] [--bucket B]   queue a Glacier-style restore (default 1 day, max 30)
   tapeberg get <key> [--bucket B]    cat a restored object to stdout
   tapeberg rm <key> [--bucket B]     soft-delete an object (tape bytes reclaimed at repack)
@@ -64,9 +65,12 @@ func run(args []string) error {
 	if err := loadConfEnv(); err != nil {
 		return fmt.Errorf("conf: %w", err)
 	}
-	if len(args) == 0 {
-		fmt.Fprint(os.Stderr, usageText)
-		os.Exit(2)
+	if len(args) == 0 || args[0] == "--help" || args[0] == "-h" || args[0] == "help" {
+		// First-class help (issue #74): stdout, exit 0, BEFORE config
+		// loading so --help works on machines with no conf at all.
+		// Unknown commands below still hit stderr with exit 2.
+		fmt.Print(usageText)
+		return nil
 	}
 	cmd, rest := args[0], args[1:]
 

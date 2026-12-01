@@ -492,4 +492,26 @@ V_PLACE=$(PGOPTIONS= psql "$TAPEBERG_DB_URL" -tAc "SELECT count(*) FROM $DR_SCHE
 PGOPTIONS= $PSQL -c "DROP SCHEMA $DR_SCHEMA CASCADE" >/dev/null
 echo "backup-catalog: dump round-tripped from tape, doc counts verified on import ($V_OBJ objects, $V_PLACE placements)"
 
+say "cli help: first-class --help/-h/no-args, usage↔dispatch in sync (issue #74)"
+"$BIN" --help > "$WORK/help.out" 2> "$WORK/help.err" \
+  || { cat "$WORK/help.err"; fail "cli: --help must succeed (exit 0)"; }
+[ -s "$WORK/help.out" ] && [ ! -s "$WORK/help.err" ] \
+  || fail "cli: --help must print usage to stdout, not stderr"
+grep -q 'backup-catalog' "$WORK/help.out" || fail "cli: usage does not document backup-catalog"
+"$BIN" -h > /dev/null 2>&1 || fail "cli: -h must exit 0"
+"$BIN" > /dev/null 2>&1 || fail "cli: no-args must behave as help (exit 0)"
+"$BIN" no-such-command-xyz 2> "$WORK/bad.err" && fail "cli: unknown command must fail"
+grep -q 'unknown command' "$WORK/bad.err" || fail "cli: unknown command must say so on stderr"
+# Usage↔dispatch sync, statically (never EXECUTE the commands here —
+# some have side effects). Every 'tapeberg X' usage line must have a
+# dispatch case (or the pre-switch special case).
+FAILC=""
+for C in $(grep -oP '^  tapeberg \K\S+' "$WORK/help.out"); do
+  if ! grep -qE "case \"$C\"|cmd == \"$C\"" "$ROOT/main.go"; then
+    FAILC="$FAILC $C"
+  fi
+done
+[ -z "$FAILC" ] || fail "cli: usage documents commands with no dispatch case:$FAILC"
+echo "cli help: help flags exit 0 to stdout, usage↔dispatch in sync"
+
 printf '\nE2E PASS — all basic functions verified\n'
