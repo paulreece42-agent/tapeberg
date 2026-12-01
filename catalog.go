@@ -6,6 +6,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/lib/pq"
@@ -167,19 +168,28 @@ func listBucketsFor(db *sql.DB, u AuthUser) ([]BucketRow, error) {
 }
 
 // listObjectsFor scopes object listing the same way.
-func listObjectsFor(db *sql.DB, bucket, prefix string, u AuthUser) ([]Object, error) {
+// listAllOrdered returns every live object under prefix, key-ordered
+// by BYTE order (COLLATE "C": listing cursors must be order-stable
+// whatever the database locale). The prefix is matched with an escaped
+// LIKE so client prefixes containing % or _ (legal S3 key bytes) are
+// literals, not wildcards (issue #64). Buckets were already listed
+// without a LIMIT before this change; the catalog stays small enough
+// that pagination precision beats a halfway cursor (the paging is
+// exact and unit-tested in paginateAndRollup).
+func listAllOrdered(db *sql.DB, bucket, prefix string, u AuthUser) ([]Object, error) {
 	q := `
 		SELECT o.id, o.key, o.size_bytes, COALESCE(o.sha256,''), COALESCE(o.etag,''), o.storage_class,
 		       COALESCE(o.disk_path,''), o.created_at
 		FROM objects o JOIN buckets b ON b.id = o.bucket_id
-		WHERE b.name = $1 AND ($2 = '' OR o.key LIKE $2 || '%')
+		WHERE b.name = $1
+		  AND ($2 = '' OR o.key LIKE $2 || '%' ESCAPE '\')
 		  AND o.upload_id IS NULL AND o.deleted_at IS NULL`
-	args := []interface{}{bucket, prefix}
+	args := []interface{}{bucket, escapeLike(prefix)}
 	if !u.IsAdmin {
 		q += ` AND o.owner_id = $3`
 		args = append(args, u.ID)
 	}
-	q += ` ORDER BY o.key`
+	q += ` ORDER BY o.key COLLATE "C"`
 	rows, err := db.Query(q, args...)
 	if err != nil {
 		return nil, err
@@ -193,7 +203,104 @@ func listObjectsFor(db *sql.DB, bucket, prefix string, u AuthUser) ([]Object, er
 		}
 		out = append(out, o)
 	}
-	return out, rows.Err()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+// listEntry is one rendered ListBucketResult line: either a real
+// object (obj set) or a rolled-up "directory" (common set, the full
+// common prefix including the delimiter).
+type listEntry struct {
+	obj    *Object
+	common string
+}
+
+// paginateAndRollup slices an ordered key list into one
+// ListBucketResult page (issue #64): entries before marker are skipped
+// (our own opaque markers are `k:<key>` for keys and `g:<group>` for
+// common prefixes — a resumption can't accidentally re-show a
+// rolled-up group's remaining keys, which a bare group-name marker
+// would); when a delimiter is set, everything under the same common
+// prefix folds into ONE entry that counts once toward maxKeys,
+// S3-style. Returns the page and truncated; the next-page marker is
+// entryMarker(page[len(page)-1]) when truncated.
+func paginateAndRollup(objs []Object, prefix, marker, delim string, maxKeys int) (page []listEntry, truncated bool) {
+	skip := func(k string) bool {
+		switch {
+		case marker == "":
+			return false
+		case strings.HasPrefix(marker, "g:"):
+			// The shown group was already rendered: everything before
+			// it AND everything under it (incl. the bare "dir/" key)
+			// is gone (issue #64).
+			group := marker[2:]
+			return k <= group || strings.HasPrefix(k, group)
+		case strings.HasPrefix(marker, "k:"):
+			m := marker[2:]
+			return k <= m
+		default: // client-minted V1 marker: a plain key
+			return k <= marker
+		}
+	}
+	// C-collate order groups delimiting runs; a run folds to one entry.
+	var lastGroup string
+	for i := range objs {
+		k := objs[i].Key
+		if skip(k) {
+			continue
+		}
+		isGroup := false
+		group := ""
+		if delim != "" && strings.HasPrefix(k, prefix) {
+			rel := k[len(prefix):]
+			if j := strings.Index(rel, delim); j >= 0 {
+				group = k[:len(prefix)+j+len(delim)]
+				isGroup = true
+			}
+		}
+		if isGroup && group == lastGroup {
+			continue // same rolled-up group, already on the page
+		}
+		if len(page) >= maxKeys {
+			// Page is full: truncated only if THIS entry would have
+			// been new — otherwise clients loop forever re-walking a
+			// final exactly-full page (the IsTruncated-lies trap).
+			truncated = true
+			break
+		}
+		if isGroup {
+			lastGroup = group
+			page = append(page, listEntry{common: group})
+			continue
+		}
+		page = append(page, listEntry{obj: &objs[i]})
+	}
+	return page, truncated
+}
+
+// entryMarker renders the resumption token for the last page entry.
+func entryMarker(e listEntry) string {
+	if e.common != "" {
+		return "g:" + e.common
+	}
+	return "k:" + e.obj.Key
+}
+
+// escapeLike escapes LIKE metacharacters for use with ESCAPE '\': a
+// client prefix of `100%_files` must match the literal string, not
+// everything starting "100" + any two chars (issue #64).
+func escapeLike(s string) string {
+	var b strings.Builder
+	for _, r := range s {
+		switch r {
+		case '\\', '%', '_':
+			b.WriteByte('\\')
+		}
+		b.WriteRune(r)
+	}
+	return b.String()
 }
 
 func listObjects(db *sql.DB, bucket, prefix string) ([]Object, error) {
