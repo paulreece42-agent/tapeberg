@@ -740,6 +740,32 @@ NK=$($AWS s3api list-objects-v2 --bucket s3e2e-keys --prefix 'raw65/' --query 'l
 [ "$NK" = 1 ] || fail "raw %%2F created $NK objects under raw65/, want exactly 1"
 echo "raw %2F: encoded-form PUT lands as one slashed key, readable both forms"
 
+say "limbo placeholders: clean 409s (no pq text), DELETE un-bricks the key (issue #63)"
+$AWS s3api create-multipart-upload --bucket s3e2e-keys --key 'limbo63/x.tar' >/dev/null 2>&1 \
+  || fail "limbo: initial multipart initiate failed"
+# A second initiate on the abandoned placeholder must be a clean 409 —
+# the old code surfaced the raw pq unique-constraint error as a 500.
+OUT=$($AWS s3api create-multipart-upload --bucket s3e2e-keys --key 'limbo63/x.tar' 2>&1 || true)
+[ -n "$OUT" ] || fail "limbo: second initiate output empty"
+echo "$OUT" | grep -q 'OperationAborted' || fail "limbo: second initiate must be 409 OperationAborted, got: $OUT"
+if echo "$OUT" | grep -qi 'pq:'; then fail "limbo: driver text leaked to the client: $OUT"; fi
+# putObject on the same limbo key: 409 with the recovery hint.
+OUT=$($AWS s3api put-object --bucket s3e2e-keys --key 'limbo63/x.tar' --body "$WORK/raw65" 2>&1 || true)
+echo "$OUT" | grep -q 'OperationAborted' || fail "limbo: put on limbo key must be 409 OperationAborted, got: $OUT"
+# THE recovery path: DELETE the key aborts the stranded upload and the
+# key becomes uploadable again (old code: 404 — stuck until the TTL sweep).
+$AWS s3api delete-object --bucket s3e2e-keys --key 'limbo63/x.tar' >/dev/null 2>&1 \
+  || fail "limbo: DELETE on a placeholder-only key must abort the stranded upload, not 404"
+UP=$($AWS s3api create-multipart-upload --bucket s3e2e-keys --key 'limbo63/x.tar' --query 'UploadId' --output text)
+[ -n "$UP" ] || fail "limbo: key still un-uploadable after DELETE"
+$AWS s3api abort-multipart-upload --bucket s3e2e-keys --key 'limbo63/x.tar' --upload-id "$UP" >/dev/null 2>&1 \
+  || fail "limbo: abort of the fresh upload failed"
+$AWS s3api put-object --bucket s3e2e-keys --key 'limbo63/x.tar' --body "$WORK/raw65" >/dev/null 2>&1 \
+  || fail "limbo: put after clearing the placeholder must succeed (key is un-bricked)"
+$AWS s3api delete-object --bucket s3e2e-keys --key 'limbo63/x.tar' >/dev/null 2>&1 \
+  || fail "limbo: cleanup delete failed"
+echo "limbo: 409-not-500 initiates, no driver text, DELETE clears the limbo, key re-uploadable"
+
 kill $SRV_PID 2>/dev/null || true
 SRV_PID=""
 printf '\nS3 E2E PASS — Glacier wire contract verified via awscli\n'

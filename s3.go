@@ -647,10 +647,17 @@ func (s *s3srv) putObject(w http.ResponseWriter, r *http.Request, bucket, key st
 	// buffering the whole object only to reject it at the end. A client
 	// that retries 5x (s3cmd does) otherwise pays the full transfer
 	// again per attempt. The post-ingest check below stays as the race
-	// fallback; getObjectIn filters by visibility, so a hidden object
-	// still falls through to it.
-	if _, err := getObjectIn(s.db, bucket, key); err == nil {
+	// fallback; a hidden object still falls through to it. A LIVE
+	// PLACEHOLDER (abandoned upload) is reported distinctly (issue #63):
+	// it used to be invisible here too, so the key limbo'd for the TTL
+	// sweep's duration.
+	if prev, err := getAnyObjectIn(s.db, bucket, key); err == nil {
+		if prev.UploadID != "" {
+			return errS3("OperationAborted", "key is in a failed upload's limbo state — delete the key to clear the stranded upload, or wait for the TTL sweep (v0 has no overwrite)", http.StatusConflict)
+		}
 		return errS3("OperationAborted", "key exists (v0 has no overwrite)", http.StatusConflict)
+	} else if !errors.Is(err, ErrNotFound) {
+		return err
 	}
 	// The bucket's bound pool decides which tape set archives this object.
 	pool, err := bucketPool(s.db, bucket)
@@ -800,7 +807,13 @@ func (s *s3srv) getMultipart(w http.ResponseWriter, r *http.Request, obj *Object
 // the worker's repack pass reclaims the tape. Idempotent: a missing
 // key also returns 204.
 func (s *s3srv) deleteObject(w http.ResponseWriter, r *http.Request, bucket, key string) error {
-	obj, err := getObjectIn(s.db, bucket, key)
+	// getAnyObjectIn (issue #63): a key whose only row is a LIVE
+	// multipart placeholder used to 404 here — the operator could not
+	// clear a failed upload and re-upload the key until the TTL sweep
+	// tombstoned it. Deleting it now aborts the stranded upload with
+	// the same softDeleteObject path the worker's sweep uses, so
+	// queued part archives cancel and buffered parts are removed.
+	obj, err := getAnyObjectIn(s.db, bucket, key)
 	if err != nil {
 		if !errors.Is(err, ErrNotFound) {
 			return err // transient catalog failure is NOT "already gone"
@@ -964,9 +977,17 @@ func (s *s3srv) initiateMultipart(w http.ResponseWriter, r *http.Request, bucket
 	}
 	// v0 has no overwrite; the upload's placeholder object row would
 	// otherwise collide on objects_bucket_key_live_uniq and surface as
-	// a 500. Say 409 like putObject does (issue #37).
-	if _, err := getObjectIn(s.db, bucket, key); err == nil {
+	// a 500. Say 409 like putObject does (issue #37) — and when the
+	// collision is a LIVE PLACEHOLDER (abandoned upload, issue #63),
+	// say so: the raw pq 500 made s3cmd retry forever while the key
+	// stayed stranded until the TTL sweep.
+	if prev, err := getAnyObjectIn(s.db, bucket, key); err == nil {
+		if prev.UploadID != "" {
+			return errS3("OperationAborted", "another upload of this key is already in progress — the previous attempt was abandoned; delete the key to clear it, or wait for the TTL sweep (v0 has no overwrite)", http.StatusConflict)
+		}
 		return errS3("OperationAborted", "key exists (v0 has no overwrite)", http.StatusConflict)
+	} else if !errors.Is(err, ErrNotFound) {
+		return err
 	}
 	raw := make([]byte, 16)
 	if _, err := rand.Read(raw); err != nil {
@@ -979,7 +1000,13 @@ func (s *s3srv) initiateMultipart(w http.ResponseWriter, r *http.Request, bucket
 	if err != nil {
 		return notFoundOr(err, "NoSuchBucket", "bucket does not exist")
 	}
+	// The pre-check above narrows the race window to microseconds; if a
+	// concurrent initiate still wins the INSERT, map the unique
+	// violation to the same clean 409 instead of leaking `pq:` text.
 	if err := createUpload(s.db, bucket, key, uploadID, s.user(r).ID, pool); err != nil {
+		if isUniqueViolation(err) {
+			return errS3("OperationAborted", "another upload of this key is already in progress — the previous attempt was abandoned; delete the key to clear it, or wait for the TTL sweep (v0 has no overwrite)", http.StatusConflict)
+		}
 		return err
 	}
 	w.Header().Set("Content-Type", "application/xml")
