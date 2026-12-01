@@ -148,6 +148,12 @@ func run(args []string) error {
 	case "bucket":
 		return cmdBucket(cfg, rest)
 
+	case "backup-catalog":
+		if len(positionalArgs(rest)) > 0 {
+			return fmt.Errorf("usage: tapeberg backup-catalog")
+		}
+		return cmdBackupCatalog(cfg, envIntDefault("TAPEBERG_BACKUP_TIMEOUT_MIN", catalogDumpTimeoutDefault))
+
 	case "status":
 		return cmdStatus(cfg)
 
@@ -550,6 +556,7 @@ func LoadConfig() (Config, error) {
 		UploadTTLDays:   envIntDefault("TAPEBERG_UPLOAD_TTL_DAYS", 7),
 		PartMinBytes: int64(envIntDefault("TAPEBERG_PART_MIN_BYTES", 5<<20)),
 		PartMaxBytes: int64(envIntDefault("TAPEBERG_PART_MAX_BYTES", 5<<30)),
+		Schema:          envDefault("TAPEBERG_SCHEMA", "public"),
 		Drives:      splitCSV(os.Getenv("TAPEBERG_DRIVES")),
 		S3Listen:    envDefault("TAPEBERG_S3_LISTEN", ":7333"),
 		S3Key:       os.Getenv("TAPEBERG_S3_KEY"),

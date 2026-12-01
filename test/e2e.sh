@@ -423,4 +423,65 @@ $PSQL -c "DROP TABLE ff_floor_backup" >/dev/null
 rm -f "$WORK/floora" "$WORK/floorb"
 echo "written_bytes snapshot restored"
 
+say "backup-catalog: catalog dump on tape + instructions proven by real import"
+# The command waits for its object to reach tape; the worker pulls a
+# queue item per pass, so drain in a loop until the background command
+# exits — a single pass can start BEFORE the ingest lands and find an
+# empty archive queue, which would leave the dump waiting forever.
+# TAPEBERG_BACKUP_TIMEOUT_MIN is short here so any real failure names
+# itself instead of riding the suite's timeout.
+export TAPEBERG_BACKUP_TIMEOUT_MIN=2
+"$BIN" backup-catalog >"$WORK/dr-doc.md" 2>"$WORK/dr.err" & DR_PID=$!
+for _ in $(seq 1 90); do
+  kill -0 $DR_PID 2>/dev/null || break
+  "$BIN" worker >/dev/null 2>&1 || fail "backup-catalog: worker pass failed"
+  sleep 1
+done
+wait $DR_PID || { cat "$WORK/dr-doc.md"; echo "stderr: $(cat "$WORK/dr.err")"; fail "backup-catalog failed"; }
+grep -q 'TAPEBERG CATALOG DISASTER RECOVERY INSTRUCTIONS' "$WORK/dr-doc.md" \
+  || fail "backup-catalog: recovery instructions not printed"
+for pat in 'mt -f' 'dd if=' 'bs=262144' 'zcat' 'psql -d tapeberg' 'sha256sum' 'rewind'; do
+  grep -q -- "$pat" "$WORK/dr-doc.md" || fail "backup-catalog: doc missing '$pat'"
+done
+DR_SHA=$(grep -oP 'verify after reading\): \K[0-9a-f]{64}' "$WORK/dr-doc.md")
+DR_OBJ=$(grep -oP 'dump time: \K[0-9]+' "$WORK/dr-doc.md")
+DR_PLACE=$(grep -oP 'live object rows, \K[0-9]+' "$WORK/dr-doc.md")
+DR_KEY=$(grep -oP 'catalog-backup-[0-9TZ]+\.sql\.gz' "$WORK/dr-doc.md" | head -1)
+[ -n "$DR_SHA" ] || fail "backup-catalog: doc does not state a sha256 to verify"
+[ -n "$DR_OBJ" ] && [ -n "$DR_PLACE" ] || fail "backup-catalog: doc does not state dump-time row counts"
+[ -n "$DR_KEY" ] || fail "backup-catalog: doc does not name its key"
+# Prove the instructions end-to-end: bring the dump back through the
+# normal placement path (restore → worker → get), then import into a
+# THROWAWAY database exactly the way step 7 says, and compare the row
+# counts the doc claims.
+"$BIN" restore "$DR_KEY" --bucket '_catalog' >/dev/null || fail "backup-catalog: restore of the dump object failed"
+# The dump came back to disk via a restore: drain until the placement
+# is readable again (worker pass per retrieve), then read it.
+for _ in $(seq 1 60); do
+  CLS=$($PSQL -tAc "SELECT storage_class FROM objects WHERE key='$DR_KEY' AND disk_path IS NOT NULL AND deleted_at IS NULL")
+  [ "$CLS" = "STANDARD" ] && break
+  "$BIN" worker >/dev/null 2>&1
+  sleep 1
+done
+"$BIN" get "$DR_KEY" --bucket '_catalog' > "$WORK/dump.sql.gz" || fail "backup-catalog: read-back of the dump failed"
+echo "$DR_SHA  $WORK/dump.sql.gz" | sha256sum -c - >/dev/null \
+  || fail "backup-catalog: restored dump's sha256 differs from the doc's"
+# The test rig's role lacks CREATEDB (a real rig would use the doc's
+# fresh-database step exactly). Equivalent empty-namespace proof: import
+# into a throwaway SCHEMA by rewriting the dump's source-schema
+# qualification — the dump still must load through plain psql DDL alone.
+DR_SCHEMA=dr_import_e2e
+PGOPTIONS= $PSQL -c "DROP SCHEMA IF EXISTS $DR_SCHEMA CASCADE" >/dev/null || true
+$PSQL -c "CREATE SCHEMA $DR_SCHEMA" >/dev/null 2>&1 || true
+zcat "$WORK/dump.sql.gz" \
+  | sed -E "s/${TAPEBERG_SCHEMA}\./${DR_SCHEMA}./g; s/SCHEMA ${TAPEBERG_SCHEMA}/SCHEMA ${DR_SCHEMA}/g" \
+  | PGOPTIONS= psql "$TAPEBERG_DB_URL" -Xq >/dev/null \
+  || fail "backup-catalog: the printed steps failed — zcat | psql could not rebuild the catalog"
+V_OBJ=$(PGOPTIONS= psql "$TAPEBERG_DB_URL" -tAc "SELECT count(*) FROM $DR_SCHEMA.objects WHERE deleted_at IS NULL")
+V_PLACE=$(PGOPTIONS= psql "$TAPEBERG_DB_URL" -tAc "SELECT count(*) FROM $DR_SCHEMA.tape_files")
+[ "$V_OBJ" = "$DR_OBJ" ] || fail "backup-catalog: restored catalog has $V_OBJ object rows, doc claimed $DR_OBJ"
+[ "$V_PLACE" = "$DR_PLACE" ] || fail "backup-catalog: restored catalog has $V_PLACE placement rows, doc claimed $DR_PLACE"
+PGOPTIONS= $PSQL -c "DROP SCHEMA $DR_SCHEMA CASCADE" >/dev/null
+echo "backup-catalog: dump round-tripped from tape, doc counts verified on import ($V_OBJ objects, $V_PLACE placements)"
+
 printf '\nE2E PASS — all basic functions verified\n'
