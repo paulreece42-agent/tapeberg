@@ -337,15 +337,57 @@ type objectXML struct {
 	StorageClass string `xml:"StorageClass"`
 }
 
+// commonPrefixXML renders a ListObjectsV1/V2 CommonPrefixes entry: the
+// "directories" S3 fakes by rolling up everything under a delimiter
+// (issue #64).
+// listBucketEntries decodes the ListBucket query params (marker /
+// start-after / continuation-token / delimiter, with list-type=2
+// semantics when set) and returns one page of entries plus the
+// truncated flag (issue #64).
+func (s *s3srv) listBucketEntries(bucket string, r *http.Request) ([]listEntry, bool, error) {
+	q := r.URL.Query()
+	marker := q.Get("marker")
+	if q.Get("list-type") == "2" {
+		if t := q.Get("continuation-token"); t != "" {
+			marker = t
+		} else if sa := q.Get("start-after"); sa != "" {
+			marker = "k:" + sa // start-after is strictly-after, first page only
+		}
+	}
+	mk := 1000
+	if v := q.Get("max-keys"); v != "" {
+		if n, e := strconv.Atoi(v); e == nil && n >= 0 && n < 1000 {
+			mk = n
+		}
+	}
+	objs, err := listAllOrdered(s.db, bucket, q.Get("prefix"), s.user(r))
+	if err != nil {
+		return nil, false, err
+	}
+	page, truncated := paginateAndRollup(objs, q.Get("prefix"), marker, q.Get("delimiter"), mk)
+	return page, truncated, nil
+}
+
+type commonPrefixXML struct {
+	Prefix string `xml:"Prefix"`
+}
+
 type listObjectsXML struct {
-	XMLName     xml.Name    `xml:"ListBucketResult"`
-	Xmlns       string      `xml:"xmlns,attr"`
-	Name        string      `xml:"Name"`
-	Prefix      string      `xml:"Prefix"`
-	KeyCount    int         `xml:"KeyCount"`
-	MaxKeys     int         `xml:"MaxKeys"`
-	IsTruncated bool        `xml:"IsTruncated"`
-	Contents    []objectXML `xml:"Contents"`
+	XMLName     xml.Name          `xml:"ListBucketResult"`
+	Xmlns       string            `xml:"xmlns,attr"`
+	Name        string            `xml:"Name"`
+	Prefix      string            `xml:"Prefix"`
+	Delimiter   string            `xml:"Delimiter,omitempty"`
+	Marker      string            `xml:"Marker,omitempty"`    // V1
+	StartAfter  string            `xml:"StartAfter,omitempty"` // V2
+	ContinuationToken string     `xml:"ContinuationToken,omitempty"` // V2
+	NextContinuationToken string `xml:"NextContinuationToken,omitempty"` // V2
+	NextMarker  string            `xml:"NextMarker,omitempty"`        // V1
+	KeyCount    int               `xml:"KeyCount"`                    // V2
+	MaxKeys     int               `xml:"MaxKeys"`
+	IsTruncated bool              `xml:"IsTruncated"`
+	Contents    []objectXML       `xml:"Contents"`
+	CommonPrefixes []commonPrefixXML `xml:"CommonPrefixes"`
 }
 
 type restoreRequestXML struct {
@@ -471,13 +513,50 @@ func (s *s3srv) serveBucket(w http.ResponseWriter, r *http.Request, bucket strin
 		if !canSee(s.user(r), owner) {
 			return errS3("NoSuchBucket", "bucket does not exist", http.StatusNotFound)
 		}
-		objs, err := listObjectsFor(s.db, bucket, r.URL.Query().Get("prefix"), s.user(r))
+		objs, truncated, err := s.listBucketEntries(bucket, r)
 		if err != nil {
 			return err
 		}
-		out := listObjectsXML{Xmlns: s3XMLNS, Name: bucket, Prefix: r.URL.Query().Get("prefix"),
-			MaxKeys: 1000, KeyCount: len(objs)}
-		for _, o := range objs {
+		q := r.URL.Query()
+		v2 := q.Get("list-type") == "2"
+		maxKeys := 1000
+		if mk := q.Get("max-keys"); mk != "" {
+			if n, e := strconv.Atoi(mk); e == nil {
+				if n < 0 {
+					return errS3("InvalidArgument", "max-keys must not be negative", http.StatusBadRequest)
+				}
+				if n < 1000 {
+					maxKeys = n
+				}
+			}
+		}
+		out := listObjectsXML{Xmlns: s3XMLNS, Name: bucket, Prefix: q.Get("prefix"),
+			Delimiter: q.Get("delimiter"), MaxKeys: maxKeys}
+		if maxKeys == 0 {
+			objs = nil // spec: max-keys=0 → empty page, IsTruncated=false
+		} else {
+			out.IsTruncated = truncated
+		}
+		if v2 {
+			out.StartAfter = q.Get("start-after")
+			out.ContinuationToken = q.Get("continuation-token")
+		} else {
+			out.Marker = q.Get("marker")
+		}
+		if truncated && len(objs) > 0 {
+			if v2 {
+				out.NextContinuationToken = entryMarker(objs[len(objs)-1])
+			} else {
+				out.NextMarker = entryMarker(objs[len(objs)-1])
+			}
+		}
+		for _, e := range objs {
+			if e.common != "" {
+				// rolled-up "directory" entry: rendered as CommonPrefix
+				out.CommonPrefixes = append(out.CommonPrefixes, commonPrefixXML{Prefix: e.common})
+				continue
+			}
+			o := e.obj
 			sc := o.StorageClass
 			if sc == "STANDARD" {
 				sc = "" // STANDARD is the default; S3 omits it
@@ -487,6 +566,7 @@ func (s *s3srv) serveBucket(w http.ResponseWriter, r *http.Request, bucket strin
 				ETag: `"` + o.etagOf() + `"`, Size: o.Size, StorageClass: sc,
 			})
 		}
+		out.KeyCount = len(out.Contents) + len(out.CommonPrefixes)
 		w.Header().Set("Content-Type", "application/xml")
 		return xml.NewEncoder(w).Encode(out)
 	default:
