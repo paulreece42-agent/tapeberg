@@ -37,6 +37,7 @@ type Object struct {
 	DiskPath     string // "" when tape-only
 	OwnerID      int64  // 0 = system (CLI ingests, legacy rows)
 	CreatedAt    time.Time
+	UploadID     string // non-empty = live multipart placeholder (issue #63 limbo)
 }
 
 // etagOf is what object-serving code presents as the S3 ETag: the
@@ -323,6 +324,39 @@ func listObjects(db *sql.DB, bucket, prefix string) ([]Object, error) {
 		out = append(out, o)
 	}
 	return out, rows.Err()
+}
+
+// getAnyObjectIn is getObjectIn WITHOUT the `upload_id IS NULL`
+// filter: it also returns live multipart placeholders (issue #63).
+// Callers that must treat the placeholder state differently (409
+// messaging, abort-on-delete) read o.UploadID; plain consumers keep
+// using getObjectIn so a limbo upload never masquerades as an object.
+func getAnyObjectIn(db *sql.DB, bucket, key string) (*Object, error) {
+	bid, err := bucketIDByName(db, bucket)
+	if err != nil {
+		return nil, err
+	}
+	o := &Object{Key: key}
+	var sha, path, upid sql.NullString
+	var owner sql.NullInt64
+	err = db.QueryRow(`
+		SELECT id, size_bytes, sha256, COALESCE(etag,''), storage_class, disk_path, created_at, owner_id, upload_id
+		FROM objects WHERE bucket_id = $1 AND key = $2
+		  AND deleted_at IS NULL`, bid, key).
+		Scan(&o.ID, &o.Size, &sha, &o.Etag, &o.StorageClass, &path, &o.CreatedAt, &owner, &upid)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, fmt.Errorf("object %q: %w", key, ErrNotFound)
+	}
+	if err != nil {
+		return nil, err
+	}
+	o.SHA256 = sha.String
+	o.DiskPath = path.String
+	if owner.Valid {
+		o.OwnerID = owner.Int64
+	}
+	o.UploadID = upid.String
+	return o, nil
 }
 
 func getObjectIn(db *sql.DB, bucket, key string) (*Object, error) {
