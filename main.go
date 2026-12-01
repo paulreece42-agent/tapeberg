@@ -218,6 +218,12 @@ func ingestStream(db *sql.DB, cfg Config, bucket, key string, r io.Reader, pool 
 	if err := os.MkdirAll(cfg.BufferDir, 0o755); err != nil {
 		return nil, err
 	}
+	// Refuse before staging (issue #66): a worker stuck on a full tape
+	// must not turn arriving uploads into a full staging disk. The S3
+	// layer maps ErrBufferFull to 507 so clients back off and retry.
+	if err := bufferFull(cfg.BufferDir, cfg.BufferMaxPct); err != nil {
+		return nil, err
+	}
 	// Staged under a name tapeberg picks, never the key: S3 keys arrive
 	// decoded (%2F → '/') and never cleaned of '..' ('../../etc/x'
 	// escaped the buffer, as root), and two buckets may hold the same key.
@@ -355,7 +361,23 @@ func cmdStatus(cfg Config) error {
 		return err
 	}
 	defer db.Close()
-	return printStatus(db)
+	if err := printStatus(db); err != nil {
+		return err
+	}
+	if t, used, err := bufferUsage(cfg.BufferDir); err != nil {
+		fmt.Printf("buffer: (%v)\n", err)
+	} else {
+		pct := 0
+		if t > 0 {
+			pct = int(used * 100 / t)
+		}
+		fmt.Printf("buffer: %.1f/%.1f GiB (%d%% used", float64(used)/(1<<30), float64(t)/(1<<30), pct)
+		if cfg.BufferMaxPct > 0 {
+			fmt.Printf(", upload ceiling %d%%", cfg.BufferMaxPct)
+		}
+		fmt.Println(")")
+	}
+	return nil
 }
 
 func envDefault(key, def string) string {
@@ -523,6 +545,7 @@ func LoadConfig() (Config, error) {
 		Auth:        envDefault("TAPEBERG_AUTH", "builtin"),
 		RepackThreshold: envIntDefault("TAPEBERG_REPACK_THRESHOLD", 50),
 		TapeFullFloorPct: envIntDefault("TAPEBERG_TAPE_FULL_FLOOR_PCT", 5),
+		BufferMaxPct:     envIntDefault("TAPEBERG_BUFFER_MAX_PCT", 90),
 		StaleJobMinutes: envIntDefault("TAPEBERG_STALE_JOB_MINUTES", 30),
 		UploadTTLDays:   envIntDefault("TAPEBERG_UPLOAD_TTL_DAYS", 7),
 		PartMinBytes: int64(envIntDefault("TAPEBERG_PART_MIN_BYTES", 5<<20)),
