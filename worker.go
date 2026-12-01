@@ -9,6 +9,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"strings"
@@ -73,10 +74,10 @@ type Config struct {
 	// Drives are all tape drives available to this rig, in DTE order
 	// (TAPEBERG_DRIVES). RAIT shard stripes write/read in parallel
 	// across them; the first entry is the single-drive path's drive.
-	Drives     []string
-	S3Listen    string
-	S3Key       string
-	S3Secret    string
+	Drives   []string
+	S3Listen string
+	S3Key    string
+	S3Secret string
 }
 
 func newChanger(cfg Config) (Changer, error) {
@@ -99,7 +100,7 @@ func RunWorker(cfg Config) error {
 			os.O_CREATE|os.O_RDWR, 0o644); err == nil {
 			defer lf.Close()
 			if err := syscall.Flock(int(lf.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
-				fmt.Println("worker: another instance holds the lock; skipping this pass")
+				logf(slog.LevelInfo, "%s", "worker: another instance holds the lock; skipping this pass")
 				return nil
 			}
 		}
@@ -127,7 +128,7 @@ func RunWorker(cfg Config) error {
 			// swallowed, a stale-migration box just skips recovery
 			// forever (seen on the production rig while migrations
 			// lagged the deployed binary).
-			fmt.Printf("worker: stale-job reap FAILED (%s): %v — is migration 0012 applied?\n", table, err)
+			logf(slog.LevelError, "worker: stale-job reap FAILED (%s): %v — is migration 0012 applied?\n", table, err)
 			return -1
 		}
 		n, _ := res.RowsAffected()
@@ -135,7 +136,7 @@ func RunWorker(cfg Config) error {
 	}
 	arn, rrn := reap("archive_requests"), reap("retrieve_requests")
 	if arn > 0 || rrn > 0 {
-		fmt.Printf("worker: recovered %d stale archive + %d stale restore job(s) from a dead worker\n", arn, rrn)
+		logf(slog.LevelInfo, "worker: recovered %d stale archive + %d stale restore job(s) from a dead worker\n", arn, rrn)
 		if n := NewNotifierFromEnv(); n.Enabled() {
 			_ = n.Notify(fmt.Sprintf("📼 tapeberg: reaped %d stale in-flight job(s) — previous worker died? (archive %d, restore %d)", arn+rrn, arn, rrn))
 		}
@@ -181,7 +182,7 @@ func uploadSweep(db *sql.DB, cfg Config) error {
 		for _, p := range paths {
 			_ = os.Remove(p)
 		}
-		fmt.Printf("worker: abandoned multipart upload %q expired after %d day(s) — tombstoned\n", key, cfg.UploadTTLDays)
+		logf(slog.LevelWarn, "worker: abandoned multipart upload %q expired after %d day(s) — tombstoned\n", key, cfg.UploadTTLDays)
 	}
 	return nil
 }
@@ -204,7 +205,7 @@ func drainArchives(db *sql.DB, cfg Config, ch Changer) error {
 				// and end the pass — the retrieves and repack still run.
 				// Failing here would permanently strand the batch and its
 				// callers would report success (issue #40).
-				fmt.Printf("worker: pool %s: no tape fits — %d archive request(s) wait for media\n", cfg.Pool, len(reqs))
+				logf(slog.LevelWarn, "worker: pool %s: no tape fits — %d archive request(s) wait for media\n", cfg.Pool, len(reqs))
 				if n := NewNotifierFromEnv(); n.Enabled() {
 					_ = n.Notify(fmt.Sprintf("📼 tapeberg: pool %s has no tape that fits — %d archive request(s) waiting for media", cfg.Pool, len(reqs)))
 				}
@@ -252,7 +253,7 @@ func archiveOne(db *sql.DB, cfg Config, ch Changer, req *ArchiveReq) error {
 			if err := setArchivePending(db, req.ID); err != nil {
 				return err
 			}
-			fmt.Printf("worker: %s hit EOM mid-%s — tape full, retrying elsewhere\n", tape.Barcode, req.Key)
+			logf(slog.LevelWarn, "worker: %s hit EOM mid-%s — tape full, retrying elsewhere\n", tape.Barcode, req.Key)
 			continue
 		}
 		if werr != nil {
@@ -281,7 +282,7 @@ func archiveOne(db *sql.DB, cfg Config, ch Changer, req *ArchiveReq) error {
 		_ = db.QueryRow(`SELECT COALESCE(disk_path,'') FROM object_parts
 			WHERE object_id=$1 AND part_number=$2`, req.ObjectID, req.PartNumber).Scan(&curPath)
 		if live == 0 || (curPath != "" && curPath != req.DiskPath) {
-			fmt.Printf("worker: %s part %d superseded mid-write (re-uploaded) — its tape copy becomes dead space\n", req.Key, req.PartNumber)
+			logf(slog.LevelWarn, "worker: %s part %d superseded mid-write (re-uploaded) — its tape copy becomes dead space\n", req.Key, req.PartNumber)
 			if err := markArchiveWritten(db, req.ID); err != nil && !errors.Is(err, ErrNotFound) {
 				return err
 			}
@@ -324,9 +325,9 @@ func archiveOne(db *sql.DB, cfg Config, ch Changer, req *ArchiveReq) error {
 		}
 		mp, _ := isMultipart(db, req.ObjectID)
 		if mp {
-			fmt.Printf("worker: %s part %d → %s (archive_id %d)\n", req.Key, req.PartNumber, tape.Barcode, archiveID)
+			logf(slog.LevelInfo, "worker: %s part %d → %s (archive_id %d)\n", req.Key, req.PartNumber, tape.Barcode, archiveID)
 		} else {
-			fmt.Printf("worker: %s → %s (archive_id %d)\n", req.Key, tape.Barcode, archiveID)
+			logf(slog.LevelInfo, "worker: %s → %s (archive_id %d)\n", req.Key, tape.Barcode, archiveID)
 		}
 		return nil
 	}
@@ -369,7 +370,7 @@ func drainRestores(db *sql.DB, cfg Config, ch Changer) error {
 			if err := setRetrievePool(db, req.ID, pp); err != nil {
 				return err
 			}
-			fmt.Printf("worker: restore of %s re-routed %s -> %s (its tapes are in pool %s)\n", req.Key, cfg.Pool, pp, pp)
+			logf(slog.LevelInfo, "worker: restore of %s re-routed %s -> %s (its tapes are in pool %s)\n", req.Key, cfg.Pool, pp, pp)
 			continue
 		}
 		if err := restoreOne(db, cfg, ch, req); err != nil {
@@ -444,7 +445,7 @@ func restoreOne(db *sql.DB, cfg Config, ch Changer, req *RetrieveReq) error {
 	if err := ch.Unload(); err != nil {
 		return err
 	}
-	fmt.Printf("worker: restored %s from %s (pinned %d days)\n", req.Key, tf.Barcode, req.PinDays)
+	logf(slog.LevelInfo, "worker: restored %s from %s (pinned %d days)\n", req.Key, tf.Barcode, req.PinDays)
 	return nil
 }
 
@@ -475,7 +476,7 @@ func restoreOneEC(db *sql.DB, cfg Config, ch Changer, req *RetrieveReq, ec *ECCo
 	if err := restoreComplete(db, req.ID, time.Now().AddDate(0, 0, req.PinDays)); err != nil {
 		return err
 	}
-	fmt.Printf("worker: restored %s from RAIT %d+%d stripe (pinned %d days)\n", req.Key, ec.K, ec.M, req.PinDays)
+	logf(slog.LevelInfo, "worker: restored %s from RAIT %d+%d stripe (pinned %d days)\n", req.Key, ec.K, ec.M, req.PinDays)
 	return nil
 }
 
@@ -567,7 +568,7 @@ func restoreMultipart(db *sql.DB, cfg Config, ch Changer, req *RetrieveReq) erro
 			tapes = append(tapes, p.Barcode)
 		}
 	}
-	fmt.Printf("worker: restored %s (%d parts from %s, pinned %d days)\n", req.Key, len(parts), strings.Join(tapes, "+"), req.PinDays)
+	logf(slog.LevelInfo, "worker: restored %s (%d parts from %s, pinned %d days)\n", req.Key, len(parts), strings.Join(tapes, "+"), req.PinDays)
 	return nil
 }
 
@@ -600,9 +601,9 @@ func expirySweep(db *sql.DB, pool string) error {
 			return err
 		}
 		if len(paths) > 0 {
-			fmt.Printf("worker: pin expired — %s (%d parts) unpinned back to GLACIER\n", filepath.Base(paths[0]), len(paths))
+			logf(slog.LevelWarn, "worker: pin expired — %s (%d parts) unpinned back to GLACIER\n", filepath.Base(paths[0]), len(paths))
 		} else {
-			fmt.Printf("worker: pin expired — %s unpinned back to GLACIER\n", e.DiskPath)
+			logf(slog.LevelWarn, "worker: pin expired — %s unpinned back to GLACIER\n", e.DiskPath)
 		}
 	}
 	return nil
@@ -632,13 +633,13 @@ func repackPass(db *sql.DB, cfg Config, ch Changer) error {
 			if err := markTapeRetired(db, src.ID); err != nil {
 				return err
 			}
-			fmt.Printf("worker: repack — %s is 100%% dead (%d bytes); retired\n", src.Barcode, src.Written)
+			logf(slog.LevelInfo, "worker: repack — %s is 100%% dead (%d bytes); retired\n", src.Barcode, src.Written)
 			continue
 		}
-		fmt.Printf("worker: repack — %s is %d%% dead (%d of %d bytes); moving %d live file(s)\n",
+		logf(slog.LevelInfo, "worker: repack — %s is %d%% dead (%d of %d bytes); moving %d live file(s)\n",
 			src.Barcode, src.Dead*100/src.Written, src.Dead, src.Written, len(files))
 		if err := ch.Load(src.Barcode); err != nil {
-			fmt.Printf("worker: repack — cannot load %s: %v (left as-is)\n", src.Barcode, err)
+			logf(slog.LevelWarn, "worker: repack — cannot load %s: %v (left as-is)\n", src.Barcode, err)
 			continue
 		}
 		aborted := false
@@ -652,25 +653,25 @@ func repackPass(db *sql.DB, cfg Config, ch Changer) error {
 			// record, the wrong bytes re-archived.
 			if i > 0 {
 				if err := ch.Load(src.Barcode); err != nil {
-					fmt.Printf("worker: repack — cannot reload %s for file %d: %v (tape left as-is)\n", src.Barcode, f.PhysicalFile, err)
+					logf(slog.LevelWarn, "worker: repack — cannot reload %s for file %d: %v (tape left as-is)\n", src.Barcode, f.PhysicalFile, err)
 					aborted = true
 					break
 				}
 			}
 			sha, rerr := readTapeFile(cfg.Drive, f.PhysicalFile, tmp)
 			if rerr != nil {
-				fmt.Printf("worker: repack — %s file %d read failed: %v (tape left as-is)\n", src.Barcode, f.PhysicalFile, rerr)
+				logf(slog.LevelInfo, "worker: repack — %s file %d read failed: %v (tape left as-is)\n", src.Barcode, f.PhysicalFile, rerr)
 				aborted = true
 				break
 			}
 			if f.Sha256 != "" && sha != f.Sha256 {
-				fmt.Printf("worker: repack — %s file %d checksum mismatch: got %s, expected %s (tape SUSPECT, left as-is)\n",
+				logf(slog.LevelInfo, "worker: repack — %s file %d checksum mismatch: got %s, expected %s (tape SUSPECT, left as-is)\n",
 					src.Barcode, f.PhysicalFile, sha, f.Sha256)
 				aborted = true
 				break
 			}
 			if err := repackOneFile(db, cfg, ch, src.ID, &f, tmp); err != nil {
-				fmt.Printf("worker: repack — %s file %d: %v (tape left as-is)\n", src.Barcode, f.PhysicalFile, err)
+				logf(slog.LevelInfo, "worker: repack — %s file %d: %v (tape left as-is)\n", src.Barcode, f.PhysicalFile, err)
 				aborted = true
 				break
 			}
@@ -686,7 +687,7 @@ func repackPass(db *sql.DB, cfg Config, ch Changer) error {
 		if err := ch.Unload(); err != nil {
 			return err
 		}
-		fmt.Printf("worker: repack — %s retired (%d bytes reclaimed; erase + 'tapeberg tape reuse %s' to reuse)\n", src.Barcode, src.Dead, src.Barcode)
+		logf(slog.LevelInfo, "worker: repack — %s retired (%d bytes reclaimed; erase + 'tapeberg tape reuse %s' to reuse)\n", src.Barcode, src.Dead, src.Barcode)
 	}
 	return nil
 }
@@ -733,7 +734,6 @@ func repackOneFile(db *sql.DB, cfg Config, ch Changer, srcTape int64, f *LiveTap
 	}
 	return fmt.Errorf("ran out of target tapes")
 }
-
 
 // ---------- erasure coding (RAIT) ----------
 
@@ -885,7 +885,7 @@ func ecArchive(db *sql.DB, cfg Config, ch Changer, req *ArchiveReq, ec *ECConfig
 				done[i] = true
 			case ErrTapeFull:
 				_ = markTapeFull(db, targets[i].ID)
-				fmt.Printf("worker: ec — %s hit EOM mid-shard; retrying elsewhere\n", targets[i].Barcode)
+				logf(slog.LevelWarn, "worker: ec — %s hit EOM mid-shard; retrying elsewhere\n", targets[i].Barcode)
 				nt, err := pickShardTarget(db, cfg.Pool, shards[i].Size, used, req.ObjectID, int64(req.PartNumber))
 				if err != nil {
 					return failArchive(db, req.ID, fmt.Sprintf("ec stripe: %v", err))
@@ -928,10 +928,10 @@ func ecArchive(db *sql.DB, cfg Config, ch Changer, req *ArchiveReq, ec *ECConfig
 		}
 	}
 	if mp, _ := isMultipart(db, req.ObjectID); mp {
-		fmt.Printf("worker: %s part %d → RAIT %d+%d across %s\n",
+		logf(slog.LevelInfo, "worker: %s part %d → RAIT %d+%d across %s\n",
 			req.Key, req.PartNumber, ec.K, ec.M, strings.Join(tapes, "+"))
 	} else {
-		fmt.Printf("worker: %s → RAIT %d+%d across %s\n", req.Key, ec.K, ec.M, strings.Join(tapes, "+"))
+		logf(slog.LevelInfo, "worker: %s → RAIT %d+%d across %s\n", req.Key, ec.K, ec.M, strings.Join(tapes, "+"))
 	}
 	return nil
 }
@@ -1069,7 +1069,7 @@ func restoreMultipartEC(db *sql.DB, cfg Config, ch Changer, req *RetrieveReq, ec
 	if err := restoreComplete(db, req.ID, time.Now().AddDate(0, 0, req.PinDays)); err != nil {
 		return err
 	}
-	fmt.Printf("worker: restored %s (%d RAIT %d+%d parts, pinned %d days)\n",
+	logf(slog.LevelInfo, "worker: restored %s (%d RAIT %d+%d parts, pinned %d days)\n",
 		req.Key, len(parts), ec.K, ec.M, req.PinDays)
 	return nil
 }
