@@ -41,6 +41,7 @@ export TAPEBERG_CHANGER=manual              # or robot (autochanger)
 # notifications (optional, any mix):
 export TAPEBERG_TELEGRAM_TOKEN=... TAPEBERG_TELEGRAM_CHAT=...
 export TAPEBERG_WEBHOOK_URL=...             # POSTs {"text": ...} (Slack incoming-webhook shape)
+export TAPEBERG_LOG_LEVEL=info              # operational log level: debug|info|warn|error (issue #73)
 tapeberg doctor                             # readiness check
 tapeberg tape add 000259L5                  # register a new tape (capacity hint default 1500GB)
 ```

@@ -2,8 +2,10 @@
 //
 // Implements the subset of Amazon S3 that makes awscli work against a
 // homelab tape archive:
-//   ListBuckets, CreateBucket, HeadBucket, ListObjectsV2, GetBucketLocation
-//   PutObject, GetObject, HeadObject, RestoreObject
+//
+//	ListBuckets, CreateBucket, HeadBucket, ListObjectsV2, GetBucketLocation
+//	PutObject, GetObject, HeadObject, RestoreObject
+//
 // Glacier semantics: after the worker archives an object its HEAD/GET
 // report storage class GLACIER; GET returns 403 InvalidObjectState until
 // RestoreObject (202 Accepted) has been drained by a worker pass; the
@@ -29,6 +31,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
 	"net/url"
 	"os"
@@ -61,7 +64,7 @@ func cmdS3Serve(cfg Config, listen string) error {
 	if !auth.Enabled() {
 		fmt.Fprintln(os.Stderr, "s3: WARNING — no users and no TAPEBERG_S3_KEY/SECRET; running in UNSIGNED dev mode")
 	}
-	fmt.Printf("tapeberg s3: listening on %s (path-style, bucket-in-path, auth=%s)\n", listen, auth.Name())
+	logf(slog.LevelInfo, "tapeberg s3: listening on %s (path-style, bucket-in-path, auth=%s)\n", listen, auth.Name())
 	return http.ListenAndServe(listen, s)
 }
 
@@ -379,21 +382,21 @@ type commonPrefixXML struct {
 }
 
 type listObjectsXML struct {
-	XMLName     xml.Name          `xml:"ListBucketResult"`
-	Xmlns       string            `xml:"xmlns,attr"`
-	Name        string            `xml:"Name"`
-	Prefix      string            `xml:"Prefix"`
-	Delimiter   string            `xml:"Delimiter,omitempty"`
-	Marker      string            `xml:"Marker,omitempty"`    // V1
-	StartAfter  string            `xml:"StartAfter,omitempty"` // V2
-	ContinuationToken string     `xml:"ContinuationToken,omitempty"` // V2
-	NextContinuationToken string `xml:"NextContinuationToken,omitempty"` // V2
-	NextMarker  string            `xml:"NextMarker,omitempty"`        // V1
-	KeyCount    int               `xml:"KeyCount"`                    // V2
-	MaxKeys     int               `xml:"MaxKeys"`
-	IsTruncated bool              `xml:"IsTruncated"`
-	Contents    []objectXML       `xml:"Contents"`
-	CommonPrefixes []commonPrefixXML `xml:"CommonPrefixes"`
+	XMLName               xml.Name          `xml:"ListBucketResult"`
+	Xmlns                 string            `xml:"xmlns,attr"`
+	Name                  string            `xml:"Name"`
+	Prefix                string            `xml:"Prefix"`
+	Delimiter             string            `xml:"Delimiter,omitempty"`
+	Marker                string            `xml:"Marker,omitempty"`                // V1
+	StartAfter            string            `xml:"StartAfter,omitempty"`            // V2
+	ContinuationToken     string            `xml:"ContinuationToken,omitempty"`     // V2
+	NextContinuationToken string            `xml:"NextContinuationToken,omitempty"` // V2
+	NextMarker            string            `xml:"NextMarker,omitempty"`            // V1
+	KeyCount              int               `xml:"KeyCount"`                        // V2
+	MaxKeys               int               `xml:"MaxKeys"`
+	IsTruncated           bool              `xml:"IsTruncated"`
+	Contents              []objectXML       `xml:"Contents"`
+	CommonPrefixes        []commonPrefixXML `xml:"CommonPrefixes"`
 }
 
 type restoreRequestXML struct {
@@ -886,7 +889,6 @@ func (s *s3srv) restoreObject(w http.ResponseWriter, r *http.Request, bucket, ke
 	return nil
 }
 
-
 // ---- multipart uploads ----
 // Parts stay parts on disk and tape (each part one atomic tape file);
 // GET merges at the API layer by concatenating parts in order. Parts
@@ -1110,7 +1112,7 @@ type completePartXML struct {
 }
 
 type completeMultipartXML struct {
-	XMLName xml.Name           `xml:"CompleteMultipartUpload"`
+	XMLName xml.Name          `xml:"CompleteMultipartUpload"`
 	Parts   []completePartXML `xml:"Part"`
 }
 
