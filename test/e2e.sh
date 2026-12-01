@@ -440,14 +440,18 @@ done
 wait $DR_PID || { cat "$WORK/dr-doc.md"; echo "stderr: $(cat "$WORK/dr.err")"; fail "backup-catalog failed"; }
 grep -q 'TAPEBERG CATALOG DISASTER RECOVERY INSTRUCTIONS' "$WORK/dr-doc.md" \
   || fail "backup-catalog: recovery instructions not printed"
-for pat in 'mt -f' 'dd if=' 'bs=262144' 'zcat' 'psql -d tapeberg' 'sha256sum' 'rewind'; do
+for pat in 'mt -f' 'dd if=' 'bs=262144' 'zcat' 'psql -d tapeberg' 'sha256sum' 'rewind' 'tar -xvf'; do
   grep -q -- "$pat" "$WORK/dr-doc.md" || fail "backup-catalog: doc missing '$pat'"
 done
-DR_SHA=$(grep -oP 'verify after reading\): \K[0-9a-f]{64}' "$WORK/dr-doc.md")
+DR_SHA=$(grep -oP 'plain dump:  sha256 == \K[0-9a-f]{64}' "$WORK/dr-doc.md")
+DR_CSHA=$(grep -oP 'custom dump: sha256 == \K[0-9a-f]{64}' "$WORK/dr-doc.md")
+TAR_SHA=$(grep -oP 'untarring\): sha256 == \K[0-9a-f]{64}' "$WORK/dr-doc.md")
 DR_OBJ=$(grep -oP 'dump time: \K[0-9]+' "$WORK/dr-doc.md")
 DR_PLACE=$(grep -oP 'live object rows, \K[0-9]+' "$WORK/dr-doc.md")
-DR_KEY=$(grep -oP 'catalog-backup-[0-9TZ]+\.sql\.gz' "$WORK/dr-doc.md" | head -1)
-[ -n "$DR_SHA" ] || fail "backup-catalog: doc does not state a sha256 to verify"
+DR_KEY=$(grep -oP 'catalog-backup-[0-9TZ]+\.tar' "$WORK/dr-doc.md" | head -1)
+[ -n "$DR_SHA" ] || fail "backup-catalog: doc does not state the plain dump's sha256"
+[ -n "$DR_CSHA" ] || fail "backup-catalog: doc does not state the custom dump's sha256"
+[ -n "$TAR_SHA" ] || fail "backup-catalog: doc does not state the whole tar's sha256"
 [ -n "$DR_OBJ" ] && [ -n "$DR_PLACE" ] || fail "backup-catalog: doc does not state dump-time row counts"
 [ -n "$DR_KEY" ] || fail "backup-catalog: doc does not name its key"
 # Prove the instructions end-to-end: bring the dump back through the
@@ -463,9 +467,13 @@ for _ in $(seq 1 60); do
   "$BIN" worker >/dev/null 2>&1
   sleep 1
 done
-"$BIN" get "$DR_KEY" --bucket '_catalog' > "$WORK/dump.sql.gz" || fail "backup-catalog: read-back of the dump failed"
-echo "$DR_SHA  $WORK/dump.sql.gz" | sha256sum -c - >/dev/null \
-  || fail "backup-catalog: restored dump's sha256 differs from the doc's"
+"$BIN" get "$DR_KEY" --bucket '_catalog' > "$WORK/backup.tar" || fail "backup-catalog: read-back of the dump failed"
+tar -tf "$WORK/backup.tar" | grep -q "${DR_KEY%.tar}.sql.gz" || fail "backup-catalog: retrieved tar misses the plain dump member"
+tar -tf "$WORK/backup.tar" | grep -q "${DR_KEY%.tar}.dump" || fail "backup-catalog: retrieved tar misses the custom dump member"
+tar -xf "$WORK/backup.tar" -C "$WORK"
+[ "$(sha256sum "$WORK/backup.tar" | cut -d' ' -f1)" = "$TAR_SHA" ] || fail "backup-catalog: retrieved tar's sha256 differs from the doc's"
+sha256sum -c <<< "$DR_SHA  $WORK/${DR_KEY%.tar}.sql.gz" >/dev/null || fail "backup-catalog: extracted plain dump's sha256 differs from the doc's"
+sha256sum -c <<< "$DR_CSHA  $WORK/${DR_KEY%.tar}.dump" >/dev/null || fail "backup-catalog: extracted custom dump's sha256 differs from the doc's"
 # The test rig's role lacks CREATEDB (a real rig would use the doc's
 # fresh-database step exactly). Equivalent empty-namespace proof: import
 # into a throwaway SCHEMA by rewriting the dump's source-schema
@@ -473,7 +481,7 @@ echo "$DR_SHA  $WORK/dump.sql.gz" | sha256sum -c - >/dev/null \
 DR_SCHEMA=dr_import_e2e
 PGOPTIONS= $PSQL -c "DROP SCHEMA IF EXISTS $DR_SCHEMA CASCADE" >/dev/null || true
 $PSQL -c "CREATE SCHEMA $DR_SCHEMA" >/dev/null 2>&1 || true
-zcat "$WORK/dump.sql.gz" \
+zcat "$WORK/${DR_KEY%.tar}.sql.gz" \
   | sed -E "s/${TAPEBERG_SCHEMA}\./${DR_SCHEMA}./g; s/SCHEMA ${TAPEBERG_SCHEMA}/SCHEMA ${DR_SCHEMA}/g" \
   | PGOPTIONS= psql "$TAPEBERG_DB_URL" -Xq >/dev/null \
   || fail "backup-catalog: the printed steps failed — zcat | psql could not rebuild the catalog"
