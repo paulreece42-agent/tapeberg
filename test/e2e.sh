@@ -161,7 +161,7 @@ echo "restore queued by placement (vtl) despite TAPEBERG_POOL=$MIS; byte-identic
 
 say "worker re-routes a restore already queued in the wrong pool"
 $PSQL -c "INSERT INTO retrieve_requests (object_id, pin_days, pool) SELECT id, 1, '$MIS' FROM objects WHERE key='e2e-file3'" >/dev/null
-out=$(TAPEBERG_POOL=$MIS "$BIN" worker)
+out=$(TAPEBERG_POOL=$MIS "$BIN" worker 2>&1)
 echo "$out"
 echo "$out" | grep "re-routed $MIS -> vtl" >/dev/null || fail "the $MIS worker did not re-route the misqueued restore"
 rp=$($PSQL -c "SELECT r.pool FROM retrieve_requests r JOIN objects o ON o.id=r.object_id WHERE o.key='e2e-file3' AND r.state='pending'")
@@ -183,7 +183,7 @@ dd if=/dev/urandom of="$WORK/src6" bs=1M count=5 status=none
 "$BIN" ingest "$WORK/src6" e2e-file6 >/dev/null
 $PSQL -q -c "UPDATE archive_requests SET state='assigned', tape_id=NULL, assigned_at=now() - interval '2 hours', updated_at=now() - interval '3 hours' WHERE object_id=(SELECT id FROM objects WHERE key='e2e-file6')" \
   || fail "stale-archive fixture failed"
-out=$("$BIN" worker)
+out=$("$BIN" worker 2>&1)
 echo "$out"
 echo "$out" | grep -q "recovered 1 stale archive" || fail "worker did not reap the stale archive job"
 wa=$($PSQL -c "SELECT r.state FROM archive_requests r JOIN objects o ON o.id=r.object_id WHERE o.key='e2e-file6'")
@@ -193,7 +193,7 @@ wa=$($PSQL -c "SELECT r.state FROM archive_requests r JOIN objects o ON o.id=r.o
 "$BIN" restore e2e-file6 3   # pin 3 days: survives the expiry sweep below
 $PSQL -q -c "UPDATE retrieve_requests SET state='restoring', assigned_at=now() - interval '2 hours', updated_at=now() - interval '3 hours' WHERE object_id=(SELECT id FROM objects WHERE key='e2e-file6')" \
   || fail "stale-restore fixture failed"
-out=$("$BIN" worker)
+out=$("$BIN" worker 2>&1)
 echo "$out"
 echo "$out" | grep -q "1 stale restore" || fail "worker did not reap the stale restore job"
 s=$($PSQL -c "SELECT r.state FROM retrieve_requests r JOIN objects o ON o.id=r.object_id WHERE o.key='e2e-file6' ORDER BY r.id DESC LIMIT 1")
@@ -422,6 +422,20 @@ $PSQL -c "UPDATE tapes t SET written_bytes = b.written_bytes, state = b.state, i
 $PSQL -c "DROP TABLE ff_floor_backup" >/dev/null
 rm -f "$WORK/floora" "$WORK/floorb"
 echo "written_bytes snapshot restored"
+
+say "logging: operational lines carry ISO timestamps + levels; TAPEBERG_LOG_LEVEL filters (issue #73)"
+printf 'log-fixture' > "$WORK/logline"
+"$BIN" ingest "$WORK/logline" log-e2e >/dev/null || fail "logging: ingest fixture"
+L=$("$BIN" worker 2>&1)
+echo "$L" | grep -q 'level=INFO' || fail "logging: worker operational lines must carry a level token (got: $L)"
+echo "$L" | grep -qE 'time=[0-9]{4}-[0-9]{2}-[0-9]{2}T' || fail "logging: worker lines must carry an ISO-8601 timestamp (got: $L)"
+# warn level suppresses the info-class completion line but the work still happens
+"$BIN" ingest "$WORK/logline" log-e2e-2 >/dev/null || fail "logging: ingest fixture 2"
+W2=$(TAPEBERG_LOG_LEVEL=warn "$BIN" worker 2>&1)
+if echo "$W2" | grep -q 'level=INFO'; then fail "logging: TAPEBERG_LOG_LEVEL=warn must suppress info lines (got: $W2)"; fi
+[ "$($PSQL -tAc "SELECT storage_class FROM objects WHERE key='log-e2e-2' AND deleted_at IS NULL")" = GLACIER ] \
+  || fail "logging: warn-level worker pass must still complete the archive (behavior changed, not just volume)"
+echo "logging: leveled operation confirmed (info lines stamped, warn-level pass silent but effective)"
 
 say "backup-catalog: catalog dump on tape + instructions proven by real import"
 # The command waits for its object to reach tape; the worker pulls a

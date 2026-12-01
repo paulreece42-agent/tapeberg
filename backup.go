@@ -21,6 +21,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"os"
 	"os/exec"
 	"text/template"
@@ -122,7 +123,7 @@ func cmdBackupCatalog(cfg Config, timeoutMin int) error {
 	if err != nil {
 		return err
 	}
-	fmt.Printf("dumped catalog: plain %d B (sha256 %s), custom %d B (sha256 %s)\n",
+	logf(slog.LevelInfo, "dumped catalog: plain %d B (sha256 %s), custom %d B (sha256 %s)\n",
 		plainSize, plainSHA, customSize, customSHA)
 	// Row counts the dump contains ("at dump time"): the instructions
 	// become assertable — on restore these counts must reappear.
@@ -144,7 +145,7 @@ func cmdBackupCatalog(cfg Config, timeoutMin int) error {
 	if err != nil {
 		return err
 	}
-	fmt.Printf("queued %s into bucket %s (%d bytes) — waiting for the worker to write it to tape...\n",
+	logf(slog.LevelInfo, "queued %s into bucket %s (%d bytes) — waiting for the worker to write it to tape...\n",
 		key, catalogBackupBucket, obj.Size)
 
 	// 3. Wait for the object to reach tape (GLACIER), then read its
