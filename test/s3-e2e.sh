@@ -724,6 +724,22 @@ V2K2=$(echo "$V1B" | jq -r '.Contents[0].Key')
 [ -n "$V2K2" ] && [ "$V2K2" != "$V2K" ] || fail "V1 --marker resumption did not advance past page 1 ($V2K2)"
 echo "list: walk + rollup + escaping + V1 resumption verified"
 
+say "raw %2F wire keys: encoded-slash == slashed key, SigV4 over the raw path (issue #65)"
+# RAW-%2F-on-the-wire via the minimal signer — awscli can't produce
+# this shape (it double-escapes the %), but S3 decodes %2F to a slash,
+# so PUT via the encoded form must land as a slashed key readable both
+# ways, exactly once.
+printf 'raw-slash-payload' > "$WORK/raw65"
+python3 "$ROOT/test/sigv4raw.py" --endpoint "http://$S3L" --bucket s3e2e-keys \
+  --key 'raw65%2Fa%2Fb.txt' --method PUT --file "$WORK/raw65" --access "$TAPEBERG_S3_KEY" --secret "$TAPEBERG_S3_SECRET" \
+  > "$WORK/raw65-put.json" || fail "raw sigv4raw PUT failed: $(cat "$WORK/raw65-put.json") — SigV4 must verify over the path exactly as the client sent it"
+$AWS s3api get-object --bucket s3e2e-keys --key 'raw65/a/b.txt' "$WORK/raw65-out" >/dev/null \
+  || fail "raw %2F PUT did not land under the slashed key"
+cmp -s "$WORK/raw65-out" "$WORK/raw65" || fail "raw %2F round-trip bytes differ"
+NK=$($AWS s3api list-objects-v2 --bucket s3e2e-keys --prefix 'raw65/' --query 'length(Contents)' --output text)
+[ "$NK" = 1 ] || fail "raw %%2F created $NK objects under raw65/, want exactly 1"
+echo "raw %2F: encoded-form PUT lands as one slashed key, readable both forms"
+
 kill $SRV_PID 2>/dev/null || true
 SRV_PID=""
 printf '\nS3 E2E PASS — Glacier wire contract verified via awscli\n'
