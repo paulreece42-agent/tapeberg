@@ -203,7 +203,12 @@ func canonicalRequest(r *http.Request) (string, string) {
 	signedList := strings.Join(signed, ";")
 	return strings.Join([]string{
 		r.Method,
-		awsURIEncode(r.URL.Path, true),
+		// The canonical URI is the RAW WIRE path exactly as the client
+		// sent it (issue #65): re-encoding the decoded path mangles the
+		// signature whenever a client's escaping differs from ours, and
+		// "a%2Fb" decoded to "a/b" made the signature cover a path the
+		// client never signed.
+		r.URL.EscapedPath(),
 		canonicalQuery(r.URL.RawQuery),
 		ch.String(),
 		signedList,
@@ -255,7 +260,8 @@ func (s *s3srv) verifySigV4(r *http.Request) (AuthUser, error) {
 	}
 	cr := strings.Join([]string{
 		r.Method,
-		awsURIEncode(r.URL.Path, true),
+		// Raw wire path, same reason as the SigV4 builder (issue #65).
+		r.URL.EscapedPath(),
 		canonicalQuery(r.URL.RawQuery),
 		ch.String(),
 		strings.Join(signed, ";"),
@@ -432,8 +438,23 @@ func (s *s3srv) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	r = r.WithContext(context.WithValue(r.Context(), userCtxKey{}, u))
-	path := strings.TrimPrefix(r.URL.Path, "/")
-	bucket, key, _ := strings.Cut(path, "/")
+	// Split on the RAW path, decode ONLY the key (issue #65): S3 keys
+	// are decoded values, so "a%2Fb.txt" and "a/b.txt" are the same
+	// object, and a bucket/key split performed on the already-decoded
+	// path would let an encoded slash change which bucket a request
+	// addresses. EscapedPath preserves the client's exact escaping.
+	path := strings.TrimPrefix(r.URL.EscapedPath(), "/")
+	bucketRaw, keyRaw, _ := strings.Cut(path, "/")
+	bucket, err := url.PathUnescape(bucketRaw)
+	if err != nil {
+		bucket = bucketRaw // tolerate non-canonical client escapes
+	}
+	key := ""
+	if keyRaw != "" {
+		if key, err = url.PathUnescape(keyRaw); err != nil {
+			key = keyRaw
+		}
+	}
 	if key != "" {
 		if err := checkObjectKey(key); err != nil {
 			writeS3Error(w, err)
