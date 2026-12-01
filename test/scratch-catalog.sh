@@ -44,6 +44,7 @@ scratch_catalog_up() {
   PGOPTIONS= psql "$TAPEBERG_DB_URL" -Xq -v ON_ERROR_STOP=1 -c "CREATE SCHEMA $SCRATCH_SCHEMA" >/dev/null \
     || fail "cannot create scratch schema $SCRATCH_SCHEMA (the catalog role needs CREATE on its database)"
   export PGOPTIONS="-c search_path=$SCRATCH_SCHEMA"
+  export TAPEBERG_SCHEMA=$SCRATCH_SCHEMA
 
   # Refuse to continue unless psql really resolves into the scratch schema.
   local cur

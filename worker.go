@@ -31,7 +31,11 @@ type Config struct {
 	ChangerDev  string
 	AckDir      string
 	Pool        string // tape pool this rig draws from (isolation)
-	Auth        string // auth backend: builtin (default), ldap/ad later
+	// Schema is the Postgres schema holding the catalog (TAPEBERG_SCHEMA,
+	// default public). Used by backup-catalog's pg_dump -n; keep it in
+	// sync with the search_path the rest of the binary uses.
+	Schema string
+	Auth   string // auth backend: builtin (default), ldap/ad later
 	// RepackThreshold is the dead-bytes percentage that makes the
 	// worker rewrite a tape (CTA-style repack). 0 disables.
 	RepackThreshold int

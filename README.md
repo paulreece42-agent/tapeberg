@@ -52,6 +52,7 @@ mode, label your physical tapes with the catalog barcodes (TB0003L5…).
 
 ```sh
 tapeberg ingest file.tar          # stage + queue for tape
+tapeberg backup-catalog           # pg_dump the catalog → tape; prints tool-less recovery instructions (cron-able)
 tapeberg worker                   # drain archive/restore queues, once
 tapeberg restore file.tar 3       # Glacier restore, pinned 3 days
 tapeberg get file.tar > out       # errors InvalidObjectState until restored
