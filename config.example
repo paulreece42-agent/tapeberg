@@ -78,6 +78,14 @@ buffer = /var/lib/tapeberg
 # 0 disables the floor.
 #tape_full_floor_pct = 5
 
+# Refuse uploads once the filesystem the STAGING BUFFER lives on is
+# this percent full — S3 clients get 507 InsufficientStorage (answered
+# on the headers, before the body is read) and back off and retry
+# until the worker drains the buffer. Stops a worker wedged on a full
+# tape from filling the disk with staged objects. 0 disables the
+# ceiling.
+#buffer_max_pct = 90
+
 # ---- S3 endpoint (`tapeberg s3`) --------------------------------------
 # Listen address (a positional argument on the command line overrides).
 #s3_listen = :7333
