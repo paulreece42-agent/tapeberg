@@ -670,6 +670,60 @@ cmp -s "$WORK/pair-out" "$WORK/pair-tiny" || fail "slow-body PUT over an existin
 rm -f "$WORK/pair-tiny" "$WORK/pair-out" "$WORK/pair-big"
 echo "fail-fast 409 on existing key: answered during body upload, object untouched"
 
+say "list: pagination, delimiter roll-up, prefix escaping (issue #64)"
+# Deterministic tree in a fresh namespace. pct%_x vs pctAXx: with the
+# LIKE-metacharacter bug, a prefix query for the literal 'pct%_x' also
+# matched 'pctAXx' (% = any run, _ = one char).
+printf 'ls-body' > "$WORK/pair-tiny"
+for k in 'ls/a.txt' 'ls/aa1.txt' 'ls/dir1/x' 'ls/dir1/y' 'ls/dir1/sub/deep' \
+         'ls/dir2/z' 'ls/dir2/' 'ls/pct%_x' 'ls/pctAXx' 'ls/zz_last'; do
+  $AWS s3api put-object --bucket s3e2e-keys --key "$k" --body "$WORK/pair-tiny" >/dev/null \
+    || fail "list tree: put $k"
+done
+# Recursive V2: every object key is present, walk terminates.
+REK=$($AWS s3api list-objects-v2 --bucket s3e2e-keys --prefix 'ls/' --query 'Contents[].Key' --output text)
+for k in 'ls/a.txt' 'ls/dir1/sub/deep' 'ls/pct%_x' 'ls/pctAXx' 'ls/zz_last' 'ls/dir2/'; do
+  ok=0
+  for w in $REK; do [ "$w" = "$k" ] && ok=1; done
+  [ "$ok" = 1 ] || fail "recursive list missing key '$k' (got: $REK)"
+done
+[ "$(echo $REK | wc -w)" = 10 ] || fail "recursive list should show exactly 10 keys, got: $REK"
+# Delimiter walk with max-keys=2: groups count once; walk terminates;
+# union covers a.txt, aa1.txt, dir1/, dir2/, pct%_x, pctAXx, zz_last.
+tot=0; tok=""; seen=""
+for _ in $(seq 1 12); do
+  if [ -n "$tok" ]; then
+    R=$($AWS s3api list-objects-v2 --bucket s3e2e-keys --prefix 'ls/' --delimiter / --max-keys 2 --continuation-token "$tok")
+  else
+    R=$($AWS s3api list-objects-v2 --bucket s3e2e-keys --prefix 'ls/' --delimiter / --max-keys 2)
+  fi
+  N=$(echo "$R" | jq '.Contents | length')
+  P=$(echo "$R" | jq '.CommonPrefixes // [] | length')
+  tot=$((tot + N + P)); pages=$_
+  seen="$seen$(echo "$R" | jq -r '[(.Contents // [])[].Key, (.CommonPrefixes // [])[].Prefix] | join(" ")') "
+  T=$(echo "$R" | jq -r '.IsTruncated')
+  tok=$(echo "$R" | jq -r '.NextContinuationToken // ""')
+  [ "$T" = true ] && [ -n "$tok" ] || break
+done
+[ "$tot" = 7 ] || fail "delimiter walk: counted $tot entries across $pages pages, want 7"
+for e in 'ls/a.txt' 'ls/aa1.txt' 'ls/dir1/' 'ls/dir2/' 'ls/pct%_x' 'ls/pctAXx' 'ls/zz_last'; do
+  ok=0
+  for w in $seen; do [ "$w" = "$e" ] && ok=1; done
+  [ "$ok" = 1 ] || fail "delimiter walk missing entry '$e' (seen: $seen)"
+done
+# Escaping: a literal prefix 'ls/pct%_x' matches ONLY that key.
+PCT=$($AWS s3api list-objects-v2 --bucket s3e2e-keys --prefix 'ls/pct%_x' --query 'length(Contents)' --output text)
+[ "$PCT" = 1 ] || fail "prefix 'ls/pct%%_x' matched $PCT keys, want 1 (LIKE escaping broke: pctAXx leaked in?)"
+# V1 (s3cmd's dialect): truncation + NextMarker + resumable pages.
+V1=$($AWS s3api list-objects --bucket s3e2e-keys --prefix 'ls/' --max-keys 3)
+VT=$(echo "$V1" | jq -r '.IsTruncated'); VM=$(echo "$V1" | jq -r '.NextMarker // ""')
+[ "$VT" = true ] && [ -n "$VM" ] || fail "V1 list: IsTruncated=$VT NextMarker='$VM', want true + a marker"
+V2K=$(echo "$V1" | jq -r '.Contents[0].Key')
+V1B=$($AWS s3api list-objects --bucket s3e2e-keys --prefix 'ls/' --max-keys 3 --marker "$VM")
+V2K2=$(echo "$V1B" | jq -r '.Contents[0].Key')
+[ -n "$V2K2" ] && [ "$V2K2" != "$V2K" ] || fail "V1 --marker resumption did not advance past page 1 ($V2K2)"
+echo "list: walk + rollup + escaping + V1 resumption verified"
+
 kill $SRV_PID 2>/dev/null || true
 SRV_PID=""
 printf '\nS3 E2E PASS — Glacier wire contract verified via awscli\n'
