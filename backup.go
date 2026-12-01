@@ -15,7 +15,9 @@ package main
 // `mt fsf` + `dd` can retrieve.
 
 import (
+	"crypto/sha256"
 	"database/sql"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -46,6 +48,12 @@ type catalogBackupDoc struct {
 	Device     string // cfg.Drive when configured; empty → placeholders
 	Objects    int64  // live object rows covered by the dump (assertable)
 	Placements int64  // tape_files rows covered by the dump (assertable)
+	// Both dumps ship inside the tar; the plain one is the tool-less
+	// floor, the custom-format one feeds pg_restore.
+	PlainName  string // <key-stem>.sql.gz inside the tar
+	PlainSHA   string
+	CustomName string // <key-stem>.dump (pg_dump -Fc)
+	CustomSHA  string
 }
 
 func cmdBackupCatalog(cfg Config, timeoutMin int) error {
@@ -78,18 +86,44 @@ func cmdBackupCatalog(cfg Config, timeoutMin int) error {
 			pool, catalogBackupBucket, catalogBackupBucket)
 	}
 
-	// 1. Dump + compress into a temp dir under the staging buffer (same
-	// filesystem rules as any staged upload; removed on exit).
+	// 1. Dump both formats into a temp dir under the staging buffer
+	// (same filesystem rules as any staged upload; removed on exit).
+	//   - plain SQL: the tool-less floor (gunzip + psql, no pg_restore)
+	//   - custom (-Fc): feeds pg_restore for selective/parallel restores
+	// They ship together in one tar: `mt fsf` + `tar -xvf /dev/nst0` is
+	// the whole device-level recovery thanks to tar's own zero-block
+	// terminator; the doc keeps a dd fallback for byte-exact sha proof.
 	tmpDir, err := os.MkdirTemp(cfg.BufferDir, "catalog-dump-*")
 	if err != nil {
 		return err
 	}
 	defer os.RemoveAll(tmpDir)
-	dumpPath := tmpDir + "/catalog-backup.sql"
-	if err := runPgDump(cfg, dumpPath); err != nil {
+	stem := time.Now().UTC().Format("catalog-backup-20060102T150405Z")
+	plainPath := tmpDir + "/" + stem + ".sql.gz"
+	customPath := tmpDir + "/" + stem + ".dump"
+	if err := runPgDump(cfg, plainPath, customPath); err != nil {
 		return err
 	}
-	key := fmt.Sprintf("catalog-backup-%s.sql.gz", time.Now().UTC().Format("20060102T150405Z"))
+	plainSHA, plainSize, err := fileSHA256(plainPath)
+	if err != nil {
+		return err
+	}
+	customSHA, customSize, err := fileSHA256(customPath)
+	if err != nil {
+		return err
+	}
+	tarPath := tmpDir + "/backup.tar"
+	if err := exec.Command("tar", "-cf", tarPath, "-C", tmpDir,
+		stem+".sql.gz", stem+".dump").Run(); err != nil {
+		return fmt.Errorf("tar failed: %w", err)
+	}
+	key := stem + ".tar"
+	objSHA, _, err := fileSHA256(tarPath)
+	if err != nil {
+		return err
+	}
+	fmt.Printf("dumped catalog: plain %d B (sha256 %s), custom %d B (sha256 %s)\n",
+		plainSize, plainSHA, customSize, customSHA)
 	// Row counts the dump contains ("at dump time"): the instructions
 	// become assertable — on restore these counts must reappear.
 	var objects, placements int64
@@ -101,7 +135,7 @@ func cmdBackupCatalog(cfg Config, timeoutMin int) error {
 
 	// 2. Archive it the usual way (staging → buffer → tape via the
 	// worker). Same path as `tapeberg ingest`, identical catalog rows.
-	in, err := os.Open(dumpPath)
+	in, err := os.Open(tarPath)
 	if err != nil {
 		return err
 	}
@@ -110,8 +144,8 @@ func cmdBackupCatalog(cfg Config, timeoutMin int) error {
 	if err != nil {
 		return err
 	}
-	fmt.Printf("queued %s into bucket %s (%d bytes, sha256 %s) — waiting for the worker to write it to tape...\n",
-		key, catalogBackupBucket, obj.Size, obj.SHA256)
+	fmt.Printf("queued %s into bucket %s (%d bytes) — waiting for the worker to write it to tape...\n",
+		key, catalogBackupBucket, obj.Size)
 
 	// 3. Wait for the object to reach tape (GLACIER), then read its
 	// placement — the instructions are meaningless until the bytes are
@@ -126,7 +160,7 @@ func cmdBackupCatalog(cfg Config, timeoutMin int) error {
 		Key:        key,
 		Bucket:     catalogBackupBucket,
 		Size:       obj.Size,
-		SHA256:     obj.SHA256,
+		SHA256:     objSHA,
 		Schema:     cfg.Schema,
 		Pool:       pool,
 		Tape:       tape,
@@ -135,16 +169,20 @@ func cmdBackupCatalog(cfg Config, timeoutMin int) error {
 		Device:     cfg.Drive,
 		Objects:    objects,
 		Placements: placements,
+		PlainName:  stem + ".sql.gz",
+		PlainSHA:   plainSHA,
+		CustomName: stem + ".dump",
+		CustomSHA:  customSHA,
 	}
 	return renderCatalogRecoveryDoc(os.Stdout, doc)
 }
 
-// runPgDump writes a plain-text dump of cfg.Schema (gzipped) to path.
-// Plain SQL over -Fc: recovery must not depend on a matching pg_restore
-// version, only on gunzip and psql.
-func runPgDump(cfg Config, path string) error {
+// runPgDump writes a plain-text dump (gzipped) AND a custom-format dump
+// (-Fc, internally compressed) of cfg.Schema. The plain SQL is the
+// recovery floor (gunzip + psql only); -Fc additionally ships so a
+// restored toolchain can do selective/parallel pg_restore.
+func runPgDump(cfg Config, plainPath, customPath string) error {
 	dumpStderr := &errBuffer{}
-	gzStderr := &errBuffer{}
 	dump := exec.Command("pg_dump", "--no-owner", "--no-privileges",
 		"--format=plain", "-n", cfg.Schema, cfg.DBURL)
 	dump.Stderr = dumpStderr
@@ -154,29 +192,40 @@ func runPgDump(cfg Config, path string) error {
 	}
 	gz := exec.Command("gzip", "-1")
 	gz.Stdin = pgDumpOut
-	gz.Stderr = gzStderr
-	out, err := os.Create(path)
+	gzTmp, err := os.Create(plainPath)
 	if err != nil {
 		return err
 	}
-	defer out.Close()
-	gz.Stdout = out
+	gz.Stdout = gzTmp
+	gzErr := &errBuffer{}
+	gz.Stderr = gzErr
 	if err := gz.Start(); err != nil {
+		gzTmp.Close()
 		return fmt.Errorf("starting gzip: %w", err)
 	}
 	if err := dump.Start(); err != nil {
 		pgDumpOut.Close() // release gzip's stdin so it can exit
 		_ = gz.Wait()
+		gzTmp.Close()
 		return fmt.Errorf("starting pg_dump: %w", err)
 	}
-	if err := dump.Wait(); err != nil {
-		pgDumpOut.Close() // unblock gzip so it exits after draining
-		_ = gz.Wait()
-		return fmt.Errorf("pg_dump failed: %v: %s", err, dumpStderr.String())
-	}
+	derr := dump.Wait()
 	pgDumpOut.Close()
-	if err := gz.Wait(); err != nil {
-		return fmt.Errorf("gzip failed: %v: %s", err, gzStderr.String())
+	gerr := gz.Wait()
+	gzTmp.Close()
+	if derr != nil {
+		return fmt.Errorf("pg_dump failed: %v: %s", derr, dumpStderr.String())
+	}
+	if gerr != nil {
+		return fmt.Errorf("gzip failed: %v: %s", gerr, gzErr.String())
+	}
+
+	customStderr := &errBuffer{}
+	custom := exec.Command("pg_dump", "--no-owner", "--no-privileges",
+		"--format=custom", "-n", cfg.Schema, "-f", customPath, cfg.DBURL)
+	custom.Stderr = customStderr
+	if err := custom.Run(); err != nil {
+		return fmt.Errorf("custom pg_dump failed: %v: %s", err, customStderr.String())
 	}
 	return nil
 }
@@ -189,6 +238,26 @@ func (e *errBuffer) Write(p []byte) (int, error) {
 }
 
 func (e *errBuffer) String() string { return string(e.b) }
+
+// fileSHA256 streams the file's digest. The dump members' sha256s go
+// into the printed instructions — a recovery that can't verify what it
+// read isn't recovery.
+func fileSHA256(path string) (string, int64, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return "", 0, err
+	}
+	defer f.Close()
+	fi, err := f.Stat()
+	if err != nil {
+		return "", 0, err
+	}
+	h := sha256.New()
+	if _, err := io.Copy(h, f); err != nil {
+		return "", 0, err
+	}
+	return hex.EncodeToString(h.Sum(nil)), fi.Size(), nil
+}
 
 // waitForCatalogBackupPlacement polls until the object is fully on tape
 // (storage class GLACIER), then returns its tape barcode and 1-based
@@ -237,19 +306,27 @@ Generated {{.DateUTC}} by tapeberg backup-catalog.
 
 ## What is stored, and where
 
-A complete logical dump of the tapeberg catalog (Postgres schema
-{{.Schema}}), compressed with gzip. It was written to tape
-**{{.Tape}}** as an ordinary object, key {{.Key}} in bucket
-{{.Bucket}} ({{.Size}} bytes on tape: one raw byte stream behind a
-single tape filemark — not an archive; plain dd reads it back).
+A tar archive with BOTH dump formats of the tapeberg catalog (Postgres
+schema {{.Schema}}):
 
-- SHA-256 of the dump file (verify after reading): {{.SHA256}}
+  - {{.PlainName}} — plain SQL, gzipped. Restores with nothing but
+    zcat and psql, no pg_restore, no version matching.
+  - {{.CustomName}} — pg_dump custom format (-Fc) for selective or
+    parallel restores via pg_restore.
+
+It was written to tape **{{.Tape}}** as an ordinary object, key {{.Key}}
+in bucket {{.Bucket}} ({{.Size}} bytes on tape: one raw byte stream
+behind a single tape filemark).
+
+- Verify the extracted plain dump:  sha256 == {{.PlainSHA}}
+- Verify the extracted custom dump: sha256 == {{.CustomSHA}}
+- Whole tar (if you dd it instead of untarring): sha256 == {{.SHA256}}
 - Tape: **{{.Tape}}**, physical tape file number {{.Filenumber}}
   (tape files count from the beginning of the tape, starting at 1).
 - Contents at dump time: {{.Objects}} live object rows, {{.Placements}}
   tape placement rows. After a restore these counts must match.
 
-## Recovering (any Linux box with mt, dd, gzip and PostgreSQL)
+## Recovering (any Linux box with mt, tar and PostgreSQL)
 
 1. Load tape **{{.Tape}}** into the drive and CONFIRM the cartridge label
    matches the barcode — mixed-up carts are the classic recovery failure.
@@ -258,22 +335,27 @@ single tape filemark — not an archive; plain dd reads it back).
    uses that node; the rewinding /dev/stN name would undo the positioning.
 3. Rewind the tape:
        mt -f {{.Device}} rewind
-4. Skip forward to the dump. It is tape file {{.Filenumber}}, and
+4. Skip forward to the backup. It is tape file {{.Filenumber}}, and
    files are 1-based, so skip {{.FsfCount}} file(s) with mt fsf; after
    {{.FsfCount}} skip(s) the head sits exactly on it:{{if .FsfCount}}
        mt -f {{.Device}} fsf {{.FsfCount}}{{else}}
        (it is the first file on the tape; nothing to skip){{end}}
-5. Read it. dd stops when reading returns zero at the filemark:
-       dd if={{.Device}} bs=262144 of={{.Key}}
+5. Extract the tar straight off the device — tar reads the tape and
+   stops at its own end-of-archive:
+       tar -xvf {{.Device}}
+   (this writes {{.PlainName}} and {{.CustomName}} into the current
+   directory; use -C /some/dir to land them elsewhere)
 6. Verify BEFORE trusting it:
-       sha256sum {{.Key}}
-   It MUST print {{.SHA256}}. If it does not, stop: check the cartridge
-   barcode, then the adjacent file numbers — off-by-one positioning is
-   the classic error.
-7. Load the dump into a fresh database (createdb comes with postgresql
-   client tools):
+       sha256sum {{.PlainName}} {{.CustomName}}
+   They MUST print {{.PlainSHA}} and {{.CustomSHA}}. If they do not,
+   stop: check the cartridge barcode, then the adjacent file numbers —
+   off-by-one positioning is the classic error. (dd fallback for a
+   byte-exact copy instead of tar: dd if={{.Device}} bs=262144 of=backup.tar
+   then sha256sum backup.tar == {{.SHA256}}, then tar -xf backup.tar.)
+7. Load the plain dump into a fresh database:
        createdb tapeberg
-       zcat {{.Key}} | psql -d tapeberg
+       zcat {{.PlainName}} | psql -d tapeberg
+   (pg_restore users: pg_restore -d tapeberg -j4 {{.CustomName}})
 8. Point TAPEBERG_DB_URL at the restored database and sanity check:
        tapeberg status
        tapeberg doctor
@@ -288,9 +370,10 @@ single tape filemark — not an archive; plain dd reads it back).
   tapes themselves are the other half of the backup. Store the latest
   backup tape(s) away from this machine.
 - Keep at least the two most recent backups before recycling any tape.
-- One line of plain curl-free truth: everything above needs only mt,
-  dd, zcat and psql — no tapeberg binaries, no matching pg_restore
-  versions.
+- The plain dump keeps recovery working with only mt, tar, zcat and
+  psql — no tapeberg binaries, no matching pg_restore versions — while
+  the custom dump speeds up selective restores once postgres tools are
+  back.
 - Cron form: tapeberg backup-catalog | mail -s 'tapeberg catalog backup' you@example.com
 `
 
