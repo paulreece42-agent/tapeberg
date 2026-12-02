@@ -455,7 +455,7 @@ done
 wait $DR_PID || { cat "$WORK/dr-doc.md"; echo "stderr: $(cat "$WORK/dr.err")"; fail "backup-catalog failed"; }
 grep -q 'TAPEBERG CATALOG DISASTER RECOVERY INSTRUCTIONS' "$WORK/dr-doc.md" \
   || fail "backup-catalog: recovery instructions not printed"
-for pat in 'mt -f' 'dd if=' 'bs=262144' 'zcat' 'psql -d tapeberg' 'sha256sum' 'rewind' 'tar -xvf'; do
+for pat in 'mt -f' 'dd if=' 'bs=262144' 'zcat' 'psql -d tapeberg' 'sha256sum' 'rewind' 'tar -b 512 -xvf'; do
   grep -q -- "$pat" "$WORK/dr-doc.md" || fail "backup-catalog: doc missing '$pat'"
 done
 DR_SHA=$(grep -oP 'plain dump:  sha256 == \K[0-9a-f]{64}' "$WORK/dr-doc.md")
@@ -469,6 +469,14 @@ DR_KEY=$(grep -oP 'catalog-backup-[0-9TZ]+\.tar' "$WORK/dr-doc.md" | head -1)
 [ -n "$TAR_SHA" ] || fail "backup-catalog: doc does not state the whole tar's sha256"
 [ -n "$DR_OBJ" ] && [ -n "$DR_PLACE" ] || fail "backup-catalog: doc does not state dump-time row counts"
 [ -n "$DR_KEY" ] || fail "backup-catalog: doc does not name its key"
+DR_PHYS=$($PSQL -tAc "SELECT tf.physical_file FROM tape_files tf JOIN objects o ON o.id=tf.object_id WHERE o.key='$DR_KEY' AND tf.part_number=1")
+[ -n "$DR_PHYS" ] || fail "backup-catalog: no physical_file for $DR_KEY"
+grep -q "physical tape file number $DR_PHYS" "$WORK/dr-doc.md" \
+  || fail "backup-catalog: doc must state physical_file $DR_PHYS (not archive_id)"
+if [ "$DR_PHYS" -gt 1 ]; then
+  grep -Eq "mt -f [^ ]+ fsf $((DR_PHYS-1))(\$| )" "$WORK/dr-doc.md" \
+    || fail "backup-catalog: doc must skip physical_file-1 = $((DR_PHYS-1))"
+fi
 # Prove the instructions end-to-end: bring the dump back through the
 # normal placement path (restore → worker → get), then import into a
 # THROWAWAY database exactly the way step 7 says, and compare the row

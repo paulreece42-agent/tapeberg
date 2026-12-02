@@ -57,6 +57,14 @@ type catalogBackupDoc struct {
 	CustomSHA  string
 }
 
+// TapeBlockBytes is the writer's per-write size in variable-block mode.
+func (catalogBackupDoc) TapeBlockBytes() int { return tapeChunk }
+
+// TarBlockFactor is the `tar -b` record that matches the writer's tape
+// blocks: tar reads factor*512 bytes per request, and st rejects reads
+// smaller than a tape block with ENOMEM.
+func (catalogBackupDoc) TarBlockFactor() int { return tapeChunk / 512 }
+
 func cmdBackupCatalog(cfg Config, timeoutMin int) error {
 	db, err := openDB(cfg.DBURL)
 	if err != nil {
@@ -91,9 +99,12 @@ func cmdBackupCatalog(cfg Config, timeoutMin int) error {
 	// (same filesystem rules as any staged upload; removed on exit).
 	//   - plain SQL: the tool-less floor (gunzip + psql, no pg_restore)
 	//   - custom (-Fc): feeds pg_restore for selective/parallel restores
-	// They ship together in one tar: `mt fsf` + `tar -xvf /dev/nst0` is
-	// the whole device-level recovery thanks to tar's own zero-block
-	// terminator; the doc keeps a dd fallback for byte-exact sha proof.
+	// They ship together in one tar: `mt fsf` + `tar -b <factor> -xvf
+	// /dev/nst0` is the whole device-level recovery thanks to tar's own
+	// zero-block terminator. The -b factor must match tapeChunk: our
+	// writer emits 256 KiB tape blocks and st rejects tar's default 10 KiB
+	// reads with ENOMEM; the doc keeps a dd fallback for byte-exact sha
+	// proof.
 	tmpDir, err := os.MkdirTemp(cfg.BufferDir, "catalog-dump-*")
 	if err != nil {
 		return err
@@ -266,6 +277,11 @@ func fileSHA256(path string) (string, int64, error) {
 // would leave the cron output empty, but a stale or missing placement
 // is worse than an error, so both are surfaced. timeoutMinutes 0 = no
 // deadline (the worker owns the tape; it may legitimately be busy).
+const catalogBackupPlacementQuery = `
+			SELECT t.barcode, tf.physical_file
+			FROM tape_files tf JOIN tapes t ON t.id = tf.tape_id
+			WHERE tf.object_id = $1 AND tf.part_number = 1`
+
 func waitForCatalogBackupPlacement(db *sql.DB, objectID int64, timeoutMinutes int) (string, int64, error) {
 	var deadline time.Time
 	if timeoutMinutes > 0 {
@@ -281,18 +297,15 @@ func waitForCatalogBackupPlacement(db *sql.DB, objectID int64, timeoutMinutes in
 		}
 		if live && class == "GLACIER" {
 			var tape string
-			var fileNo int64
-			err := db.QueryRow(`
-				SELECT t.barcode, tf.archive_id
-				FROM tape_files tf JOIN tapes t ON t.id = tf.tape_id
-				WHERE tf.object_id = $1 AND tf.part_number = 1`, objectID).Scan(&tape, &fileNo)
+			var physicalFile int64
+			err := db.QueryRow(catalogBackupPlacementQuery, objectID).Scan(&tape, &physicalFile)
 			if errors.Is(err, sql.ErrNoRows) {
 				return "", 0, fmt.Errorf("object %d is GLACIER but has no tape_files placement — catalog inconsistency; refusing to print instructions", objectID)
 			}
 			if err != nil {
 				return "", 0, err
 			}
-			return tape, fileNo, nil
+			return tape, physicalFile, nil
 		}
 		if !deadline.IsZero() && time.Now().After(deadline) {
 			return "", 0, fmt.Errorf("dump is not on tape after %d minute(s) — its archive request is still pending (worker running? tape space?). Free media or run one worker pass, then re-run backup-catalog once the queue drains", timeoutMinutes)
@@ -341,9 +354,12 @@ behind a single tape filemark).
    {{.FsfCount}} skip(s) the head sits exactly on it:{{if .FsfCount}}
        mt -f {{.Device}} fsf {{.FsfCount}}{{else}}
        (it is the first file on the tape; nothing to skip){{end}}
-5. Extract the tar straight off the device — tar reads the tape and
-   stops at its own end-of-archive:
-       tar -xvf {{.Device}}
+5. Extract the tar straight off the device. The writer uses
+   {{.TapeBlockBytes}}-byte tape blocks, so tar must read with the
+   matching record size — tar's default 10 KiB reads fail on this
+   tape with "Cannot allocate memory", and -b {{.TarBlockFactor}} is
+   that match. tar stops at its own end-of-archive:
+       tar -b {{.TarBlockFactor}} -xvf {{.Device}}
    (this writes {{.PlainName}} and {{.CustomName}} into the current
    directory; use -C /some/dir to land them elsewhere)
 6. Verify BEFORE trusting it:
