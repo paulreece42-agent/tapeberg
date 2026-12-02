@@ -49,8 +49,6 @@ func (o *Object) etagOf() string {
 	return o.SHA256
 }
 
-func bucketID(db *sql.DB) (int64, error) { return bucketIDByName(db, "tapeberg") }
-
 // dbi is what catalog helpers talk to: *sql.DB for plain statements,
 // *sql.Tx inside withTx-scoped lanes (multipart parts, ingest).
 type dbi interface {
@@ -302,28 +300,6 @@ func escapeLike(s string) string {
 		b.WriteRune(r)
 	}
 	return b.String()
-}
-
-func listObjects(db *sql.DB, bucket, prefix string) ([]Object, error) {
-	rows, err := db.Query(`
-		SELECT o.id, o.key, o.size_bytes, COALESCE(o.sha256,''), COALESCE(o.etag,''), o.storage_class, COALESCE(o.disk_path,''), o.created_at
-		FROM objects o JOIN buckets b ON b.id = o.bucket_id
-		WHERE b.name = $1 AND ($2 = '' OR o.key LIKE $2 || '%') AND o.upload_id IS NULL
-		  AND o.deleted_at IS NULL
-		ORDER BY o.key`, bucket, prefix)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	var out []Object
-	for rows.Next() {
-		var o Object
-		if err := rows.Scan(&o.ID, &o.Key, &o.Size, &o.SHA256, &o.Etag, &o.StorageClass, &o.DiskPath, &o.CreatedAt); err != nil {
-			return nil, err
-		}
-		out = append(out, o)
-	}
-	return out, rows.Err()
 }
 
 // getAnyObjectIn is getObjectIn WITHOUT the `upload_id IS NULL`
