@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"fmt"
 	"strings"
 	"testing"
 )
@@ -36,8 +37,8 @@ func TestRecoveryDocArithmetic(t *testing.T) {
 	}
 	for _, want := range []string{
 		"000123L5",
-		"tar -xvf /dev/nst0", // tar straight off the device: the user-facing ask
-		"bs=262144",          // dd fallback stays documented
+		"tar -b 512 -xvf /dev/nst0", // record size must match the 256 KiB tape blocks
+		"bs=262144",                 // dd fallback stays documented
 		"catalog-backup-20261201T020000Z.tar",
 		"plainsha456", "customsha789", "tarsha123",
 		"zcat", "psql -d tapeberg", "pg_restore", "lsscsi", "rewind",
@@ -46,6 +47,27 @@ func TestRecoveryDocArithmetic(t *testing.T) {
 		if !strings.Contains(doc, want) {
 			t.Errorf("recovery doc missing %q", want)
 		}
+	}
+}
+
+func TestRecoveryDocTarBlockMatchesWriter(t *testing.T) {
+	if tapeChunk%512 != 0 {
+		t.Fatalf("tapeChunk %d is not a whole number of tar blocks", tapeChunk)
+	}
+	var buf bytes.Buffer
+	if err := renderCatalogRecoveryDoc(&buf, catalogBackupDoc{
+		Key: "k", Bucket: "b", Tape: "T", Device: "/dev/nst0",
+		PlainName: "p", CustomName: "c",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	doc := buf.String()
+	want := fmt.Sprintf("tar -b %d -xvf /dev/nst0", tapeChunk/512)
+	if !strings.Contains(doc, want) {
+		t.Fatalf("doc must instruct %q, got:\n%s", want, doc)
+	}
+	if strings.Contains(doc, "tar -xvf /dev/nst0") {
+		t.Fatalf("doc must not use tar's default 10 KiB record on a %d-byte-block tape", tapeChunk)
 	}
 }
 
@@ -61,6 +83,15 @@ func TestRecoveryDocFirstFileHasNoFsf(t *testing.T) {
 	}
 	if strings.Contains(buf.String(), "mt fsf") && !strings.Contains(buf.String(), "nothing to skip") {
 		t.Fatalf("file 1 must not be given an fsf skip:\n%s", buf.String())
+	}
+}
+
+func TestCatalogBackupPlacementQueryUsesPhysicalFile(t *testing.T) {
+	if !strings.Contains(catalogBackupPlacementQuery, "tf.physical_file") {
+		t.Fatal("backup-catalog must position the doc by physical_file")
+	}
+	if strings.Contains(catalogBackupPlacementQuery, "tf.archive_id") {
+		t.Fatal("archive_id is Tapeberg's logical sequence, not the tape position")
 	}
 }
 
