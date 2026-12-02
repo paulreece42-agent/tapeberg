@@ -14,6 +14,10 @@
 # Required. PostgreSQL catalog (see docs/database.md).
 db_url = postgres://tapeberg:@127.0.0.1:5432/tapeberg
 
+# Schema holding the catalog for backup-catalog's pg_dump (-n). Keep
+# in sync with the search_path the rest of the binary uses.
+#schema = public
+
 # ---- Hardware (per node) -------------------------------------------
 # Required. The non-rewinding device for single-stream reads/writes.
 # Robot mode: the library's DTE 0 drive. Required by every command,
@@ -98,6 +102,18 @@ buffer = /var/lib/tapeberg
 # Legacy static key pair, used only while the catalog has NO users.
 #s3_key = change-me
 #s3_secret = change-me-too
+
+# ---- Logging ---------------------------------------------------------
+# Operational log verbosity for the worker and S3 service:
+# debug | info | warn | error. Lines carry ISO-8601 timestamps and a
+# level token; interactive CLI output is unaffected.
+#log_level = info
+
+# ---- Catalog backup --------------------------------------------------
+# Wall-clock cap (minutes) for `tapeberg backup-catalog` waiting for
+# its dump to reach tape before it prints recovery instructions.
+# 0 disables the cap.
+#backup_timeout_min = 30
 
 # ---- Notifications (manual changer) ------------------------------------
 # Any mix, all optional: the worker pings you to load a tape, and

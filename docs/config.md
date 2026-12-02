@@ -41,6 +41,7 @@ live in the catalog — see [model.md](model.md).
 | Key | Default | Meaning |
 |---|---|---|
 | `DB_URL` | — **required** | PostgreSQL URL of the catalog ([database.md](database.md)) |
+| `SCHEMA` | `public` | Catalog schema used by `backup-catalog`'s `pg_dump -n`. Keep it in sync with the `search_path` the rest of the binary uses; set it to run a second catalog in one database. |
 | `DRIVE` | — **required** | Non-rewinding tape device used for every single-stream read/write. Robot mode: must be the library's **DTE 0** drive. Required by *every* command (even `s3` and `user`), so set it on endpoint-only nodes too. Use the stable `/dev/tape/by-id/scsi-<serial>-nst` name, not `/dev/nstN` (see *Stable device names* below). |
 | `DRIVES` | unset (= `DRIVE` only) | All of the library's drives, comma-separated, **in DTE order**. Used for parallel RAIT shard writes; the first entry should equal `DRIVE`. |
 | `BUFFER` | — **required** | Disk staging directory. Also holds the worker lock (`.worker.lock`): workers sharing a buffer run one at a time. |
@@ -100,6 +101,18 @@ mtx -f $CH unload <slot> 0   # repeat for 1, 2, …
 | `AUTH` | `builtin` | Auth backend. `builtin` = users and keys in the catalog. |
 | `S3_KEY`, `S3_SECRET` | unset | Legacy static key pair, used only while the catalog has **no** users. With neither set and no users, the endpoint runs unsigned (dev mode). |
 | `S3_DEBUG` | unset | Legacy alias for `LOG_LEVEL=debug` when `LOG_LEVEL` is unset: log SigV4 canonical requests when signature checks fail. |
+
+## Logging
+
+| Key | Default | Meaning |
+|---|---|---|
+| `LOG_LEVEL` | `info` | Operational log verbosity for the worker and S3 service: `debug`, `info`, `warn`, `error`. Every line carries an ISO-8601 timestamp and a level token; interactive CLI output is unaffected. |
+
+## Catalog backup
+
+| Key | Default | Meaning |
+|---|---|---|
+| `BACKUP_TIMEOUT_MIN` | `30` | Wall-clock cap for `tapeberg backup-catalog` waiting for its dump to reach tape before it prints recovery instructions. `0` disables the cap. |
 
 ## Notifications (manual changer)
 
