@@ -65,6 +65,7 @@ func run(args []string) error {
 	if err := loadConfEnv(); err != nil {
 		return fmt.Errorf("conf: %w", err)
 	}
+	initLogging()
 	if len(args) == 0 || args[0] == "--help" || args[0] == "-h" || args[0] == "help" {
 		// First-class help (issue #74): stdout, exit 0, BEFORE config
 		// loading so --help works on machines with no conf at all.

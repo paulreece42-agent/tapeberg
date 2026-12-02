@@ -50,6 +50,16 @@ func logLevelFromEnv() slog.Level {
 
 var logLogger = newLoggerTo(os.Stderr, logLevelFromEnv())
 
+// initLogging re-applies TAPEBERG_LOG_LEVEL to the live logger. It MUST
+// run after loadConfEnv(): conf-file values are exported into the
+// environment there, and the package-level logger is built before that
+// — so a `log_level = debug` in tapeberg.conf was silently ignored
+// (issue #77). Called from run(); the initial env-only level above
+// still covers anything that logs before run().
+func initLogging() {
+	logLogger = newLoggerTo(os.Stderr, logLevelFromEnv())
+}
+
 func logDebug(msg string, kvs ...any) { logLogger.Debug(msg, kvs...) }
 func logInfo(msg string, kvs ...any)  { logLogger.Info(msg, kvs...) }
 func logWarn(msg string, kvs ...any)  { logLogger.Warn(msg, kvs...) }
