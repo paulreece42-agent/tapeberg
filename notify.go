@@ -89,5 +89,3 @@ func (n *Notifier) Notify(text string) error {
 	}
 	return firstErr
 }
-
-func queryEscape(s string) string { return url.QueryEscape(s) }
