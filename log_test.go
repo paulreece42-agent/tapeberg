@@ -95,8 +95,23 @@ func TestLogLevelFromEnv(t *testing.T) {
 	}
 	for v, want := range cases {
 		t.Setenv("TAPEBERG_LOG_LEVEL", v)
+		t.Setenv("TAPEBERG_S3_DEBUG", "")
 		if got := logLevelFromEnv(); got != want {
 			t.Errorf("TAPEBERG_LOG_LEVEL=%q gave %v, want %v", v, got, want)
 		}
+	}
+}
+
+func TestS3DebugAliasesToDebugLevel(t *testing.T) {
+	t.Setenv("TAPEBERG_LOG_LEVEL", "")
+	os.Unsetenv("TAPEBERG_LOG_LEVEL")
+	t.Setenv("TAPEBERG_S3_DEBUG", "1")
+	if got := logLevelFromEnv(); got != slog.LevelDebug {
+		t.Fatalf("TAPEBERG_S3_DEBUG with no explicit level = %v, want debug", got)
+	}
+	// An explicit level always wins over the legacy alias.
+	t.Setenv("TAPEBERG_LOG_LEVEL", "error")
+	if got := logLevelFromEnv(); got != slog.LevelError {
+		t.Fatalf("explicit TAPEBERG_LOG_LEVEL=error must beat S3_DEBUG: got %v", got)
 	}
 }
