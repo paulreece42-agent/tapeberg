@@ -36,6 +36,12 @@ func newLoggerTo(w io.Writer, level slog.Level) *slog.Logger {
 // Config: logging applies to every surface (worker, s3, admin CLI runs
 // on dead configs) and must never depend on catalog wiring.
 func logLevelFromEnv() slog.Level {
+	// TAPEBERG_S3_DEBUG is the pre-slog switch for the SigV4 mismatch
+	// dump. Keep old runbooks working as an alias for debug level, but
+	// only when no explicit TAPEBERG_LOG_LEVEL is set (env wins).
+	if os.Getenv("TAPEBERG_LOG_LEVEL") == "" && os.Getenv("TAPEBERG_S3_DEBUG") != "" {
+		return slog.LevelDebug
+	}
 	switch strings.ToLower(envDefault("TAPEBERG_LOG_LEVEL", "info")) {
 	case "debug":
 		return slog.LevelDebug
@@ -59,11 +65,6 @@ var logLogger = newLoggerTo(os.Stderr, logLevelFromEnv())
 func initLogging() {
 	logLogger = newLoggerTo(os.Stderr, logLevelFromEnv())
 }
-
-func logDebug(msg string, kvs ...any) { logLogger.Debug(msg, kvs...) }
-func logInfo(msg string, kvs ...any)  { logLogger.Info(msg, kvs...) }
-func logWarn(msg string, kvs ...any)  { logLogger.Warn(msg, kvs...) }
-func logError(msg string, kvs ...any) { logLogger.Error(msg, kvs...) }
 
 // logf routes a formatted operational line: the printf-style
 // convenience for call sites that were fmt.Printf("...", ...).
