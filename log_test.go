@@ -2,12 +2,14 @@ package main
 
 import (
 	"bytes"
+	"context"
+	"log/slog"
+	"os"
+	"path/filepath"
 	"regexp"
 	"strings"
 	"testing"
 	"time"
-
-	"log/slog"
 )
 
 func TestLogLevelsFilter(t *testing.T) {
@@ -37,6 +39,49 @@ func TestLogTimestampIsISOWithZone(t *testing.T) {
 	if _, err := time.Parse(time.RFC3339Nano, match[1]); err != nil {
 		t.Fatalf("timestamp %q is not RFC3339-parseable: %v", match[1], err)
 	}
+}
+
+func TestConfLogLevelAppliesAfterLoad(t *testing.T) {
+	dir := t.TempDir()
+	conf := filepath.Join(dir, "tapeberg.conf")
+	if err := os.WriteFile(conf, []byte("log_level = error\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	withConfEnv(t, conf, func() {
+		t.Setenv("TAPEBERG_LOG_LEVEL", "")
+		os.Unsetenv("TAPEBERG_LOG_LEVEL")
+		t.Cleanup(func() { logLogger = newLoggerTo(os.Stderr, slog.LevelInfo) })
+		// run loads the conf file and then applies the level; --help is
+		// the cheapest command that goes through that path.
+		if err := run([]string{"--help"}); err != nil {
+			t.Fatalf("run(--help) = %v", err)
+		}
+		ctx := context.Background()
+		if logLogger.Enabled(ctx, slog.LevelInfo) {
+			t.Fatal("conf-file log_level=error was not applied: info lines still enabled")
+		}
+		if !logLogger.Enabled(ctx, slog.LevelError) {
+			t.Fatal("error lines must stay enabled at log_level=error")
+		}
+	})
+}
+
+func TestEnvLogLevelBeatsConfFile(t *testing.T) {
+	dir := t.TempDir()
+	conf := filepath.Join(dir, "tapeberg.conf")
+	if err := os.WriteFile(conf, []byte("log_level = error\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	withConfEnv(t, conf, func() {
+		t.Setenv("TAPEBERG_LOG_LEVEL", "debug")
+		t.Cleanup(func() { logLogger = newLoggerTo(os.Stderr, slog.LevelInfo) })
+		if err := run([]string{"--help"}); err != nil {
+			t.Fatalf("run(--help) = %v", err)
+		}
+		if !logLogger.Enabled(context.Background(), slog.LevelDebug) {
+			t.Fatal("env must beat conf file: debug not enabled")
+		}
+	})
 }
 
 func TestLogLevelFromEnv(t *testing.T) {
