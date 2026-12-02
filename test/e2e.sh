@@ -429,6 +429,7 @@ printf 'log-fixture' > "$WORK/logline"
 L=$("$BIN" worker 2>&1)
 echo "$L" | grep -q 'level=INFO' || fail "logging: worker operational lines must carry a level token (got: $L)"
 echo "$L" | grep -qE 'time=[0-9]{4}-[0-9]{2}-[0-9]{2}T' || fail "logging: worker lines must carry an ISO-8601 timestamp (got: $L)"
+if echo "$L" | grep -q '\\n"'; then fail "logging: a message ends with a literal \n — slog escapes trailing newlines (got: $L)"; fi
 # warn level suppresses the info-class completion line but the work still happens
 "$BIN" ingest "$WORK/logline" log-e2e-2 >/dev/null || fail "logging: ingest fixture 2"
 W2=$(TAPEBERG_LOG_LEVEL=warn "$BIN" worker 2>&1)

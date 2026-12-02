@@ -220,7 +220,7 @@ func (m *ManualChanger) notify(text string) {
 		return
 	}
 	if err := m.Notify.Notify(text); err != nil {
-		logf(slog.LevelInfo, "manual-changer notify: %v\n", err)
+		logf(slog.LevelInfo, "manual-changer notify: %v", err)
 	}
 }
 
@@ -261,11 +261,11 @@ func (m *ManualChanger) tapeLoaded() bool {
 // eject rewinds and retracts the tape so the human can insert another.
 func (m *ManualChanger) eject() {
 	if out, err := exec.Command("mt", "-f", m.Drive, "rewind").CombinedOutput(); err != nil {
-		logf(slog.LevelError, "MANUAL CHANGER: rewind before eject failed: %s: %v\n", strings.TrimSpace(string(out)), err)
+		logf(slog.LevelError, "MANUAL CHANGER: rewind before eject failed: %s: %v", strings.TrimSpace(string(out)), err)
 	}
 	if out, err := exec.Command("mt", "-f", m.Drive, "offline").CombinedOutput(); err != nil {
 		// Not fatal — the load prompt asks the human to eject by hand.
-		logf(slog.LevelError, "MANUAL CHANGER: auto-eject failed (%s: %v) — please eject by hand\n", strings.TrimSpace(string(out)), err)
+		logf(slog.LevelError, "MANUAL CHANGER: auto-eject failed (%s: %v) — please eject by hand", strings.TrimSpace(string(out)), err)
 	}
 }
 
@@ -274,15 +274,15 @@ func (m *ManualChanger) Load(barcode string) error {
 	// barcode via READ ATTRIBUTE (MAM 0x0806), so we know exactly which
 	// tape is loaded. Same tape = no swap, no ping, no prompt.
 	if cur := readBarcode(m.Drive); cur == barcode {
-		logf(slog.LevelWarn, "MANUAL CHANGER: drive reports %s already loaded — no swap needed\n", cur)
+		logf(slog.LevelWarn, "MANUAL CHANGER: drive reports %s already loaded — no swap needed", cur)
 		return nil
 	} else if cur != "" {
-		logf(slog.LevelWarn, "MANUAL CHANGER: drive reports %s, need %s — ejecting to make room\n", cur, barcode)
+		logf(slog.LevelWarn, "MANUAL CHANGER: drive reports %s, need %s — ejecting to make room", cur, barcode)
 		m.eject()
 	} else if m.tapeLoaded() {
 		// A tape is physically in the drive but its barcode is unreadable
 		// (unreadable CM, or a non-LTO cart). Eject so the human picks.
-		logf(slog.LevelWarn, "MANUAL CHANGER: unknown tape in %s — ejecting to make room for %s\n", m.Drive, barcode)
+		logf(slog.LevelWarn, "MANUAL CHANGER: unknown tape in %s — ejecting to make room for %s", m.Drive, barcode)
 		m.eject()
 	}
 	if err := m.writePrompt(fmt.Sprintf(
@@ -295,7 +295,7 @@ Insert tape %s into the drive, then acknowledge:
 `, barcode, m.Drive, barcode, barcode)); err != nil {
 		return err
 	}
-	logf(slog.LevelWarn, "MANUAL CHANGER: load %s into %s — waiting for 'tapeberg ack %s'\n", barcode, m.Drive, barcode)
+	logf(slog.LevelWarn, "MANUAL CHANGER: load %s into %s — waiting for 'tapeberg ack %s'", barcode, m.Drive, barcode)
 	m.notify(fmt.Sprintf("🧊 Tapeberg: load tape %s into drive %s, then run: tapeberg ack %s", barcode, m.Drive, barcode))
 	if err := m.waitAck(barcode); err != nil {
 		return err
@@ -328,7 +328,7 @@ func (m *ManualChanger) confirmLoaded(barcode string) error {
 	for {
 		switch after := readBarcode(m.Drive); {
 		case after == barcode:
-			logf(slog.LevelWarn, "MANUAL CHANGER: drive confirms %s loaded\n", barcode)
+			logf(slog.LevelWarn, "MANUAL CHANGER: drive confirms %s loaded", barcode)
 			return nil
 		case after == "":
 			// Loud confirm loop, not trust (issue #57).
@@ -337,8 +337,7 @@ func (m *ManualChanger) confirmLoaded(barcode string) error {
 		}
 		logf(slog.LevelWarn, `MANUAL CHANGER: warning — cannot read loaded barcode (MAM unavailable)
 MANUAL CHANGER: confirming %s is in %s needs either a repaired MAM read or a fresh 'tapeberg ack %s'
-MANUAL CHANGER: wrong tape? eject and load %s — re-polling every %s, giving up in %s
-`, barcode, m.Drive, barcode, barcode, poll, window)
+MANUAL CHANGER: wrong tape? eject and load %s — re-polling every %s, giving up in %s`, barcode, m.Drive, barcode, barcode, poll, window)
 		m.notify(fmt.Sprintf("🧊 Tapeberg: MAM unreadable in %s — confirm %s with 'tapeberg ack %s' (wrong tape = eject), or it gives up in %s", m.Drive, barcode, barcode, window))
 		deadline := time.Now().Add(window)
 		for time.Now().Before(deadline) {
@@ -349,7 +348,7 @@ MANUAL CHANGER: wrong tape? eject and load %s — re-polling every %s, giving up
 			if b, err := os.ReadFile(m.AckDir + "/" + ackFile); err == nil && strings.TrimSpace(string(b)) == barcode {
 				os.Remove(m.AckDir + "/" + ackFile)
 				os.Remove(m.AckDir + "/" + promptFile)
-				logf(slog.LevelWarn, "MANUAL CHANGER: operator re-acked %s while MAM unreadable — proceeding (explicit repeated confirmation, issue #57)\n", barcode)
+				logf(slog.LevelWarn, "MANUAL CHANGER: operator re-acked %s while MAM unreadable — proceeding (explicit repeated confirmation, issue #57)", barcode)
 				return nil
 			}
 		}
