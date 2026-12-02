@@ -62,9 +62,9 @@ func cmdS3Serve(cfg Config, listen string) error {
 	}
 	s := &s3srv{cfg: cfg, db: db, auth: auth}
 	if !auth.Enabled() {
-		fmt.Fprintln(os.Stderr, "s3: WARNING — no users and no TAPEBERG_S3_KEY/SECRET; running in UNSIGNED dev mode")
+		logf(slog.LevelWarn, "s3: WARNING — no users and no TAPEBERG_S3_KEY/SECRET; running in UNSIGNED dev mode")
 	}
-	logf(slog.LevelInfo, "tapeberg s3: listening on %s (path-style, bucket-in-path, auth=%s)\n", listen, auth.Name())
+	logf(slog.LevelInfo, "tapeberg s3: listening on %s (path-style, bucket-in-path, auth=%s)", listen, auth.Name())
 	return http.ListenAndServe(listen, s)
 }
 
@@ -278,9 +278,7 @@ func (s *s3srv) verifySigV4(r *http.Request) (AuthUser, error) {
 	kSigning := hmacSHA256(kService, "aws4_request")
 	want := hex.EncodeToString(hmacSHA256(kSigning, sts))
 	if subtle.ConstantTimeCompare([]byte(want), []byte(auth.signature)) != 1 {
-		if os.Getenv("TAPEBERG_S3_DEBUG") != "" {
-			fmt.Fprintf(os.Stderr, "SIGV4 MISMATCH\n--- canonical request ---\n%s\n--- string to sign ---\n%s\n--- got %s want %s\n", cr, sts, auth.signature, want)
-		}
+		logf(slog.LevelDebug, "SIGV4 MISMATCH\n--- canonical request ---\n%s\n--- string to sign ---\n%s\n--- got %s want %s", cr, sts, auth.signature, want)
 		return AuthUser{}, errS3("SignatureDoesNotMatch", "signature mismatch", http.StatusForbidden)
 	}
 	return user, nil

@@ -99,7 +99,7 @@ mtx -f $CH unload <slot> 0   # repeat for 1, 2, …
 | `S3_LISTEN` | `:7333` | Listen address for `tapeberg s3` (a positional argument overrides it). |
 | `AUTH` | `builtin` | Auth backend. `builtin` = users and keys in the catalog. |
 | `S3_KEY`, `S3_SECRET` | unset | Legacy static key pair, used only while the catalog has **no** users. With neither set and no users, the endpoint runs unsigned (dev mode). |
-| `S3_DEBUG` | unset | Any value: log SigV4 canonical requests when signature checks fail. |
+| `S3_DEBUG` | unset | Legacy alias for `LOG_LEVEL=debug` when `LOG_LEVEL` is unset: log SigV4 canonical requests when signature checks fail. |
 
 ## Notifications (manual changer)
 
