@@ -225,3 +225,7 @@ alerts; `doctor`.
 Not yet: versioning, presigned URLs, DeleteBucket, CLI management of
 pools/buckets/tapes, sharing one catalog between nodes — see
 [docs/model.md](docs/model.md#caveats-known-gaps).
+
+Ceph RGW lifecycle cloud-tier integration is assessed in
+[docs/rgw-cloud-tier.md](docs/rgw-cloud-tier.md) — experimental; read
+the open compatibility issues before pointing RGW at a real catalog.
