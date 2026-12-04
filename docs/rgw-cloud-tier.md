@@ -1,9 +1,10 @@
 # Ceph RGW lifecycle cloud tier → tapeberg
 
-**Status: assessment / PoC guide.** This integration has not been
-validated end-to-end yet (#95). It is not a supported production
-configuration until the gaps below are fixed or have documented
-workarounds.
+**Status: PoC validated for lifecycle transition and RGW-driven restore**
+on a Ceph development build (`023110b`, `vampire`) against tapeberg
+`e49eb1a`. It is not a supported production configuration until the
+gaps below are fixed or have documented workarounds; #95 tracks the
+remaining retry/restart tests.
 
 ## What this integration does
 
@@ -90,17 +91,40 @@ Then add a lifecycle rule whose final transition uses `TAPE`:
 
 | Area | Assessment |
 |---|---|
-| Path-style S3, SigV4, bucket create/head | Expected to work |
-| Single PUT | Expected to work; metadata and idempotency gaps below |
-| Multipart upload | Supported; needs end-to-end RGW coverage (#95) |
-| `RestoreObject` 202 with empty body | Matches RGW's success handling |
+| Path-style S3, SigV4, bucket create/head | Validated |
+| Single PUT | Validated; metadata and idempotency gaps below |
+| Multipart upload | Validated with a 40 MiB object (2 parts) |
+| `RestoreObject` 202 with empty body | Validated |
 | `RestoreAlreadyInProgress` error body | RGW treats it as success |
-| `x-amz-restore` polling on HEAD | Matches RGW's `is_restore_in_progress` check |
+| `x-amz-restore` polling on HEAD | Validated |
 | GLACIER GET returning 403 `InvalidObjectState` | Matches the glacier-tier model |
-| User metadata (`x-amz-meta-*`) | Not persisted or returned (#91) |
-| Duplicate/retried PUT | 409 `OperationAborted` (#92) |
-| Single-part GLACIER HEAD `Content-Length` | Missing (#93) |
-| Durability at PUT acknowledgment | Buffered, not yet on tape (#94) |
+| User metadata (`x-amz-meta-*`) | Confirmed missing (#91) |
+| Duplicate/retried PUT | Confirmed 409 `OperationAborted` (#92) |
+| Single-part GLACIER HEAD `Content-Length` | Confirmed missing (#93) |
+| Durability at PUT acknowledgment | Confirmed: 200/STANDARD until a worker pass (#94) |
+
+## PoC results
+
+Tested with a scratch vstart RGW and a scratch tapeberg
+catalog/buffer/VTL pool. No production data.
+
+- **Single-part object:** a real bucket lifecycle rule transitioned it
+  to the cloud tier. RGW showed a `TAPE` stub; tapeberg held the object
+  as STANDARD until a worker pass, then GLACIER. RGW `RestoreObject`
+  returned 202, HEAD showed `ongoing-request="true"`, and after the
+  tapeberg restore completed RGW served the original bytes with
+  `ongoing-request="false"` and an expiry.
+- **Multipart object:** a 40 MiB object transitioned as two parts (32
+  MiB + 8 MiB), archived to tape, restored through RGW, and matched by
+  sha256. The ETag changed from the source MD5 to tapeberg's
+  multipart ETag (`...-2`), a fidelity consequence of the metadata gap
+  (#91).
+- **Gaps reproduced:** user metadata is absent on tapeberg HEAD; a
+  same-key same-bytes re-PUT returns 409; a single-part GLACIER HEAD
+  omits `Content-Length` while the multipart path includes it; and a
+  fresh PUT is STANDARD until the worker archives it.
+- **Not yet tested:** forced lost-response retry, RGW restart during an
+  in-progress restore, and lifecycle source-deletion gating.
 
 ## Known gaps
 
