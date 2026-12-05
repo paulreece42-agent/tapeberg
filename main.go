@@ -49,6 +49,8 @@ usage:
   tapeberg key <subcommand>         manage S3 keys (add --uid, rm --access-key; users may hold several)
   tapeberg status                    catalog + queue summary
   tapeberg verify <bucket> [prefix] [--json] [--all]   report whether objects are durable on tape (exit 1 if any are not)
+  tapeberg usage show [--uid U] [--bucket B] [--start-date T] [--end-date T]   RGW-style hourly usage JSON for billing
+  tapeberg usage trim [--uid U] [--bucket B] [--start-date T] [--end-date T]   delete selected hourly rollups
   tapeberg worker                   drain archive/restore queues once (run from cron)
   tapeberg s3 [listen-addr]          serve the S3/Glacier wire protocol (default :7333)
   tapeberg doctor [--notify-test]    readiness check (catalog, drive, changer, notifier)
@@ -166,6 +168,9 @@ func run(args []string) error {
 	case "verify":
 		return cmdVerify(cfg, rest)
 
+	case "usage":
+		return cmdUsage(cfg, rest)
+
 	case "worker":
 		return RunWorker(cfg)
 
@@ -230,17 +235,17 @@ func cmdIngest(cfg Config, bucket string, explicit bool, src, key string) error 
 // queues it for tape. Shared by the CLI and the S3 PutObject path.
 // owner 0 = system (CLI); S3 passes the uploading user.
 func ingestStream(db *sql.DB, cfg Config, bucket, key string, r io.Reader, pool string, owner int64) (*Object, error) {
-	return ingestStreamWithMetadata(db, cfg, bucket, key, r, pool, owner, nil)
+	return ingestStreamWithMetadata(db, cfg, bucket, key, r, pool, owner, "system", nil)
 }
 
 // ingestStreamWithMetadata is ingestStream plus the S3 x-amz-meta-*
 // headers captured at PUT/CreateMultipartUpload time (issue #91).
-func ingestStreamWithMetadata(db *sql.DB, cfg Config, bucket, key string, r io.Reader, pool string, owner int64, meta map[string]string) (*Object, error) {
+func ingestStreamWithMetadata(db *sql.DB, cfg Config, bucket, key string, r io.Reader, pool string, owner int64, ownerUID string, meta map[string]string) (*Object, error) {
 	st, err := stageStream(cfg, r)
 	if err != nil {
 		return nil, err
 	}
-	obj, err := recordStagedObject(db, bucket, key, pool, owner, meta, st)
+	obj, err := recordStagedObject(db, bucket, key, pool, owner, ownerUID, meta, st)
 	if err != nil {
 		os.Remove(st.path)
 		return nil, err
@@ -307,10 +312,10 @@ func stageStream(cfg Config, r io.Reader) (*stagedObject, error) {
 
 // recordStagedObject inserts the object row and its archive request in
 // one transaction (issue #36).
-func recordStagedObject(db *sql.DB, bucket, key, pool string, owner int64, meta map[string]string, st *stagedObject) (*Object, error) {
+func recordStagedObject(db *sql.DB, bucket, key, pool string, owner int64, ownerUID string, meta map[string]string, st *stagedObject) (*Object, error) {
 	var obj *Object
 	if err := withTx(db, func(tx *sql.Tx) error {
-		o, err := insertObject(tx, bucket, key, st.size, st.sha256, st.md5, st.path, owner, meta)
+		o, err := insertObject(tx, bucket, key, st.size, st.sha256, st.md5, st.path, owner, ownerUID, meta)
 		if err != nil {
 			return err
 		}
@@ -438,6 +443,30 @@ func envIntDefault(key string, def int) int {
 		}
 	}
 	return def
+}
+
+func envBool(key string, def bool) (bool, error) {
+	v := os.Getenv(key)
+	if v == "" {
+		return def, nil
+	}
+	b, err := parseBoolText(v)
+	if err != nil {
+		return false, fmt.Errorf("%s: %w", key, err)
+	}
+	return b, nil
+}
+
+func envPositiveInt(key string, def int) (int, error) {
+	v := os.Getenv(key)
+	if v == "" {
+		return def, nil
+	}
+	n, err := strconv.Atoi(v)
+	if err != nil || n < 1 {
+		return 0, fmt.Errorf("%s must be a positive integer, got %q", key, v)
+	}
+	return n, nil
 }
 
 // splitCSV splits a comma-separated env value (TAPEBERG_DRIVES); empty
@@ -579,27 +608,37 @@ func cmdTape(cfg Config, args []string) error {
 // LoadConfig reads and validates the environment configuration.
 func LoadConfig() (Config, error) {
 	c := Config{
-		DBURL:       os.Getenv("TAPEBERG_DB_URL"),
-		Drive:       os.Getenv("TAPEBERG_DRIVE"),
-		BufferDir:   os.Getenv("TAPEBERG_BUFFER"),
-		ChangerMode: envDefault("TAPEBERG_CHANGER", "robot"),
-		ChangerDev:  os.Getenv("TAPEBERG_CHANGER_DEV"),
-		AckDir:      envDefault("TAPEBERG_ACK_DIR", "/run/tapeberg"),
-		Pool:        envDefault("TAPEBERG_POOL", "default"),
-		Auth:        envDefault("TAPEBERG_AUTH", "builtin"),
-		RepackThreshold: envIntDefault("TAPEBERG_REPACK_THRESHOLD", 50),
+		DBURL:            os.Getenv("TAPEBERG_DB_URL"),
+		Drive:            os.Getenv("TAPEBERG_DRIVE"),
+		BufferDir:        os.Getenv("TAPEBERG_BUFFER"),
+		ChangerMode:      envDefault("TAPEBERG_CHANGER", "robot"),
+		ChangerDev:       os.Getenv("TAPEBERG_CHANGER_DEV"),
+		AckDir:           envDefault("TAPEBERG_ACK_DIR", "/run/tapeberg"),
+		Pool:             envDefault("TAPEBERG_POOL", "default"),
+		Auth:             envDefault("TAPEBERG_AUTH", "builtin"),
+		RepackThreshold:  envIntDefault("TAPEBERG_REPACK_THRESHOLD", 50),
 		TapeFullFloorPct: envIntDefault("TAPEBERG_TAPE_FULL_FLOOR_PCT", 5),
 		BufferMaxPct:     envIntDefault("TAPEBERG_BUFFER_MAX_PCT", 90),
-		StaleJobMinutes: envIntDefault("TAPEBERG_STALE_JOB_MINUTES", 30),
-		UploadTTLDays:   envIntDefault("TAPEBERG_UPLOAD_TTL_DAYS", 7),
-		PartMinBytes: int64(envIntDefault("TAPEBERG_PART_MIN_BYTES", 5<<20)),
-		PartMaxBytes: int64(envIntDefault("TAPEBERG_PART_MAX_BYTES", 5<<30)),
-		Schema:          envDefault("TAPEBERG_SCHEMA", "public"),
-		Drives:      splitCSV(os.Getenv("TAPEBERG_DRIVES")),
-		S3Listen:    envDefault("TAPEBERG_S3_LISTEN", ":7333"),
-		S3Key:       os.Getenv("TAPEBERG_S3_KEY"),
-		S3Secret:    os.Getenv("TAPEBERG_S3_SECRET"),
+		StaleJobMinutes:  envIntDefault("TAPEBERG_STALE_JOB_MINUTES", 30),
+		UploadTTLDays:    envIntDefault("TAPEBERG_UPLOAD_TTL_DAYS", 7),
+		PartMinBytes:     int64(envIntDefault("TAPEBERG_PART_MIN_BYTES", 5<<20)),
+		PartMaxBytes:     int64(envIntDefault("TAPEBERG_PART_MAX_BYTES", 5<<30)),
+		Schema:           envDefault("TAPEBERG_SCHEMA", "public"),
+		Drives:           splitCSV(os.Getenv("TAPEBERG_DRIVES")),
+		S3Listen:         envDefault("TAPEBERG_S3_LISTEN", ":7333"),
+		S3Key:            os.Getenv("TAPEBERG_S3_KEY"),
+		S3Secret:         os.Getenv("TAPEBERG_S3_SECRET"),
 	}
+	billing, err := envBool("TAPEBERG_BILLING", true)
+	if err != nil {
+		return c, err
+	}
+	flushSeconds, err := envPositiveInt("TAPEBERG_BILLING_FLUSH_SECONDS", defaultBillingFlushSeconds)
+	if err != nil {
+		return c, err
+	}
+	c.Billing = billing
+	c.BillingFlushSeconds = flushSeconds
 	var missing []string
 	if c.DBURL == "" {
 		missing = append(missing, "TAPEBERG_DB_URL")
