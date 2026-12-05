@@ -90,6 +90,17 @@ buffer = /var/lib/tapeberg
 # ceiling.
 #buffer_max_pct = 90
 
+# ---- Billing / usage accounting ------------------------------------
+# Per-user/per-bucket hourly usage rollups for `tapeberg usage show`.
+# false skips all accounting writes in the S3 endpoint and worker;
+# existing rollups remain readable. Default true.
+#billing = true
+
+# How long the S3 endpoint aggregates request counters in memory before
+# flushing one batch per dirty key to PostgreSQL. A graceful restart
+# flushes immediately; SIGKILL can lose up to this many seconds.
+#billing_flush_seconds = 300
+
 # ---- S3 endpoint (`tapeberg s3`) --------------------------------------
 # Listen address (a positional argument on the command line overrides).
 #s3_listen = :7333

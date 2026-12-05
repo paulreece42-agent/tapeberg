@@ -35,9 +35,11 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"os/signal"
 	"sort"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 )
 
@@ -64,14 +66,53 @@ func cmdS3Serve(cfg Config, listen string) error {
 	if !auth.Enabled() {
 		logf(slog.LevelWarn, "s3: WARNING — no users and no TAPEBERG_S3_KEY/SECRET; running in UNSIGNED dev mode")
 	}
+	if cfg.Billing {
+		flushEvery := time.Duration(cfg.BillingFlushSeconds) * time.Second
+		if flushEvery <= 0 {
+			flushEvery = defaultBillingFlushSeconds * time.Second
+		}
+		s.usage = newUsageStore(db, flushEvery)
+		s.usage.start()
+		defer func() {
+			if err := s.usage.Close(); err != nil {
+				logf(slog.LevelError, "tapeberg s3: final usage flush failed: %v", err)
+			}
+		}()
+		logf(slog.LevelInfo, "tapeberg s3: billing enabled (in-memory flush every %s)", flushEvery)
+	} else {
+		logf(slog.LevelInfo, "tapeberg s3: billing disabled (billing=false); usage counters are not recorded")
+	}
 	logf(slog.LevelInfo, "tapeberg s3: listening on %s (path-style, bucket-in-path, auth=%s)", listen, auth.Name())
-	return http.ListenAndServe(listen, s)
+
+	srv := &http.Server{Addr: listen, Handler: s}
+	errCh := make(chan error, 1)
+	go func() { errCh <- srv.ListenAndServe() }()
+	sigCh := make(chan os.Signal, 1)
+	signal.Notify(sigCh, os.Interrupt, syscall.SIGTERM)
+	defer signal.Stop(sigCh)
+	select {
+	case err := <-errCh:
+		if errors.Is(err, http.ErrServerClosed) {
+			return nil
+		}
+		return err
+	case <-sigCh:
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		_ = srv.Shutdown(ctx)
+		err := <-errCh
+		if err != nil && !errors.Is(err, http.ErrServerClosed) {
+			return err
+		}
+		return nil
+	}
 }
 
 type s3srv struct {
-	cfg  Config
-	db   *sql.DB
-	auth Authenticator
+	cfg   Config
+	db    *sql.DB
+	auth  Authenticator
+	usage *usageStore
 }
 
 // ---------------- SigV4 ----------------
@@ -433,11 +474,26 @@ func canSee(u AuthUser, owner int64) bool {
 }
 
 func (s *s3srv) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	// Accounting wraps the handler only when billing is enabled: the
+	// disabled path keeps the original ResponseWriter and does no
+	// per-request bookkeeping at all.
+	var uw *usageResponseWriter
+	accountUser := AuthUser{}
+	accountBucket, accountKey := "", ""
+	if s.usage != nil {
+		uw = &usageResponseWriter{ResponseWriter: w, status: http.StatusOK}
+		w = uw
+		defer func() {
+			s.accountRequest(r, accountUser, accountBucket, accountKey, uw)
+		}()
+	}
+
 	u, err := s.resolveUser(r)
 	if err != nil {
 		writeS3Error(w, err)
 		return
 	}
+	accountUser = u
 	r = r.WithContext(context.WithValue(r.Context(), userCtxKey{}, u))
 	// Split on the RAW path, decode ONLY the key (issue #65): S3 keys
 	// are decoded values, so "a%2Fb.txt" and "a/b.txt" are the same
@@ -456,6 +512,7 @@ func (s *s3srv) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			key = keyRaw
 		}
 	}
+	accountBucket, accountKey = bucket, key
 	if key != "" {
 		if err := checkObjectKey(key); err != nil {
 			writeS3Error(w, err)
@@ -502,7 +559,7 @@ func (s *s3srv) serveBucket(w http.ResponseWriter, r *http.Request, bucket strin
 		if owner, err := bucketOwner(s.db, bucket); err == nil && !canSee(u, owner) {
 			return errS3("BucketAlreadyExists", "bucket exists and is not yours", http.StatusConflict)
 		}
-		if err := createBucketIfAbsent(s.db, bucket, s.cfg.Pool, u.ID); err != nil {
+		if err := createBucketIfAbsent(s.db, bucket, s.cfg.Pool, u.ID, usagePrincipal(u)); err != nil {
 			return err
 		}
 		w.Header().Set("Location", "/"+bucket)
@@ -694,17 +751,17 @@ func (s *s3srv) putObject(w http.ResponseWriter, r *http.Request, bucket, key st
 			return err
 		}
 	}
-	return s.putNewObject(w, r, bucket, key, pool, u.ID, meta)
+	return s.putNewObject(w, r, bucket, key, pool, u.ID, usagePrincipal(u), meta)
 }
 
 // putNewObject stages a new object and records it. Shared by the normal
 // PUT path and cloud-tier PUTs whose key is not yet present.
-func (s *s3srv) putNewObject(w http.ResponseWriter, r *http.Request, bucket, key, pool string, owner int64, meta map[string]string) error {
+func (s *s3srv) putNewObject(w http.ResponseWriter, r *http.Request, bucket, key, pool string, owner int64, ownerUID string, meta map[string]string) error {
 	st, err := stageStream(s.cfg, requestBody(r))
 	if err != nil {
 		return stageErr(err)
 	}
-	obj, err := recordStagedObject(s.db, bucket, key, pool, owner, meta, st)
+	obj, err := recordStagedObject(s.db, bucket, key, pool, owner, ownerUID, meta, st)
 	if err != nil {
 		_ = os.Remove(st.path)
 		if strings.Contains(err.Error(), "already exists") {
@@ -712,6 +769,7 @@ func (s *s3srv) putNewObject(w http.ResponseWriter, r *http.Request, bucket, key
 		}
 		return err
 	}
+	noteUsageBytesReceived(w, st.size)
 	w.Header().Set("ETag", `"`+obj.etagOf()+`"`)
 	w.WriteHeader(http.StatusOK)
 	return nil
@@ -730,6 +788,7 @@ func (s *s3srv) putCloudTierExisting(w http.ResponseWriter, r *http.Request, exi
 	}
 	if existing.Size == st.size && strings.EqualFold(existing.SHA256, st.sha256) {
 		_ = os.Remove(st.path)
+		noteUsageBytesReceived(w, st.size)
 		w.Header().Set("ETag", `"`+existing.etagOf()+`"`)
 		w.WriteHeader(http.StatusOK)
 		return nil
@@ -1007,6 +1066,7 @@ func (s *s3srv) restoreObject(w http.ResponseWriter, r *http.Request, bucket, ke
 	if _, err := createRetrieveRequest(s.db, obj.ID, days, pool); err != nil {
 		return err
 	}
+	noteUsageRestoreAccepted(w)
 	w.WriteHeader(http.StatusAccepted)
 	return nil
 }
@@ -1147,7 +1207,7 @@ func (s *s3srv) initiateMultipart(w http.ResponseWriter, r *http.Request, bucket
 	// The pre-check above narrows the race window to microseconds; if a
 	// concurrent initiate still wins the INSERT, map the unique
 	// violation to the same clean 409 instead of leaking `pq:` text.
-	if err := createUpload(s.db, bucket, storedKey, key, uploadID, s.user(r).ID, pool,
+	if err := createUpload(s.db, bucket, storedKey, key, uploadID, s.user(r).ID, usagePrincipal(s.user(r)), pool,
 		userMetadataFromHeader(r.Header)); err != nil {
 		if isUniqueViolation(err) {
 			return errS3("OperationAborted", "another upload of this key is already in progress — the previous attempt was abandoned; delete the key to clear it, or wait for the TTL sweep (v0 has no overwrite)", http.StatusConflict)
@@ -1244,6 +1304,7 @@ func (s *s3srv) putPart(w http.ResponseWriter, r *http.Request, bucket, key stri
 	if oldPath != "" && oldPath != dst {
 		_ = os.Remove(oldPath)
 	}
+	noteUsageBytesReceived(w, size)
 	w.Header().Set("ETag", `"`+hex.EncodeToString(mh.Sum(nil))+`"`)
 	w.WriteHeader(http.StatusOK)
 	return nil

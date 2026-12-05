@@ -102,6 +102,13 @@ mtx -f $CH unload <slot> 0   # repeat for 1, 2, …
 | `S3_KEY`, `S3_SECRET` | unset | Legacy static key pair, used only while the catalog has **no** users. With neither set and no users, the endpoint runs unsigned (dev mode). |
 | `S3_DEBUG` | unset | Legacy alias for `LOG_LEVEL=debug` when `LOG_LEVEL` is unset: log SigV4 canonical requests when signature checks fail. |
 
+## Billing / usage accounting
+
+| Key | Default | Meaning |
+|---|---|---|
+| `BILLING` | `true` | Record hourly per-user/per-bucket usage rollups for `tapeberg usage show`. `false` skips all accounting writes in the S3 endpoint and worker; existing rollups remain readable and `usage show`/`trim` still work. |
+| `BILLING_FLUSH_SECONDS` | `300` | How long the S3 endpoint aggregates request counters in memory before flushing one batch per dirty key to PostgreSQL. A graceful shutdown flushes immediately; SIGKILL can lose up to this many seconds. |
+
 ## Logging
 
 | Key | Default | Meaning |
