@@ -321,6 +321,23 @@ if $AWS s3api complete-multipart-upload --bucket vtl --key s3e2e-idem-mp --uploa
 fi
 $AWS s3api abort-multipart-upload --bucket vtl --key s3e2e-idem-mp --upload-id "$UP3" >/dev/null 2>&1 || fail "abort of rejected re-upload failed"
 
+# The handoff report must see in-progress cloud-tier uploads by their
+# logical key (their row key is a temporary upload key) and must not
+# call a bucket safe while one is in flight.
+UPV=$($AWS s3api create-multipart-upload --bucket vtl --key s3e2e-verify-mp --metadata "rgwx-source-key=s3e2e-verify-mp" --query UploadId --output text)
+if "$BIN" verify vtl s3e2e-verify-mp --json > "$WORK/verify-uploading.json" 2> "$WORK/verify-uploading.err"; then
+  fail "verify must exit nonzero while a cloud-tier multipart upload is in flight"
+fi
+python3 -c '
+import json, sys
+d = json.load(open(sys.argv[1]))
+assert d["objects"] == 1 and d["uploading"] == 1 and d["durable"] is False, d
+e = d["entries"][0]
+assert e["key"] == "s3e2e-verify-mp", e
+assert e["state"] == "uploading" and e["safe"] is False, e
+' "$WORK/verify-uploading.json" || fail "verify did not report the logical key of an in-flight cloud-tier upload"
+$AWS s3api abort-multipart-upload --bucket vtl --key s3e2e-verify-mp --upload-id "$UPV" >/dev/null 2>&1 || fail "abort of verify fixture failed"
+
 say "tar-pipe: s3cmd multipart streaming upload"
 mkdir -p "$WORK/tarsrc"
 echo "tapeberg-tar-pipe-$RANDOM" > "$WORK/tarsrc/hello.txt"

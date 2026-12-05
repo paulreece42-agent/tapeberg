@@ -59,6 +59,7 @@ tapeberg restore file.tar 3       # Glacier restore, pinned 3 days
 tapeberg get file.tar > out       # errors InvalidObjectState until restored
 tapeberg rm file.tar              # soft delete (tape bytes reclaimed by repack)
 tapeberg status
+tapeberg verify rgw-tape --json  # gate RGW source deletion on tape placement (exit 1 if any object is not durable)
 tapeberg ack TB0003L5             # manual changer: "tape is in the drive"
 tapeberg tape add TB0004L5 1500GB # register media into $TAPEBERG_POOL (or --pool P)
 tapeberg tape ls                  # tapes: pool, state, live/dead bytes
@@ -72,6 +73,14 @@ tapeberg bucket set-pool photos default   # new archives go to default's tapes
 The CLI's ingest/restore/get/rm work on its own bucket, `tapeberg`, by
 default; `--bucket B` targets any other (ingest then archives into B's
 pool, like S3 PutObject).
+
+`tapeberg verify <bucket> [prefix]` reports tape durability for the
+cloud-tier handoff. An object is safe when every part has a
+`tape_files` placement; a freshly PUT object is `pending` until the
+worker archives it, and a GLACIER object with a missing placement is
+`incomplete`. The command exits 0 only when every matching object is
+safe, so a script can gate RGW source deletion on it. `--json` emits
+the full report; `--all` also prints safe objects in the human form.
 
 ## Pools, buckets and drives
 

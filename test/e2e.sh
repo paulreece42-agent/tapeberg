@@ -130,6 +130,40 @@ g=$($PSQL -c "SELECT count(*) FROM objects WHERE storage_class='GLACIER' AND key
 [ ! -e "$TAPEBERG_BUFFER/e2e-file1" ] || fail "disk copies should be dropped after archive"
 echo "4 objects on TB0001L5 (EOM-retried), 1 on TB0002L5 — swap verified"
 
+say "verify: tape-durability handoff report"
+"$BIN" verify tapeberg e2e-file1 --json > "$WORK/verify-safe.json" \
+  || fail "verify must accept a GLACIER object with a tape placement"
+python3 -c '
+import json, sys
+d = json.load(open(sys.argv[1]))
+assert d["objects"] == 1 and d["safe"] == 1 and d["unsafe"] == 0 and d["durable"] is True, d
+e = d["entries"][0]
+assert e["state"] == "safe" and e["storage_class"] == "GLACIER", e
+assert e["parts_required"] == 1 and e["parts_placed"] >= 1, e
+' "$WORK/verify-safe.json" || fail "verify safe JSON does not describe a tape-resident object"
+"$BIN" verify tapeberg e2e-file1 > "$WORK/verify-safe.txt" \
+  || fail "verify human report must exit 0 for a durable object"
+grep -q '1 safe' "$WORK/verify-safe.txt" || fail "verify human report missing the safe summary"
+# A freshly ingested object is buffered, not durable: the command must
+# report it and exit nonzero until a worker places it on tape.
+"$BIN" ingest "$WORK/src1" e2e-verify-pending >/dev/null
+if "$BIN" verify tapeberg e2e-verify-pending --json > "$WORK/verify-pending.json" 2> "$WORK/verify-pending.err"; then
+  fail "verify must exit nonzero while an object is only buffered"
+fi
+python3 -c '
+import json, sys
+d = json.load(open(sys.argv[1]))
+assert d["objects"] == 1 and d["safe"] == 0 and d["unsafe"] == 1, d
+assert d["pending"] == 1 and d["durable"] is False, d
+e = d["entries"][0]
+assert e["state"] == "pending" and e["storage_class"] == "STANDARD", e
+assert e["parts_required"] == 1 and e["parts_placed"] == 0, e
+' "$WORK/verify-pending.json" || fail "verify pending JSON does not describe a buffered object"
+"$BIN" rm e2e-verify-pending >/dev/null
+$PSQL -c "DELETE FROM archive_requests WHERE object_id IN (SELECT id FROM objects WHERE key='e2e-verify-pending');
+DELETE FROM objects WHERE key='e2e-verify-pending';" >/dev/null
+echo "verify: GLACIER+placement is durable; a fresh STANDARD object is pending and gates source deletion"
+
 say "worker pass 2: restore from tape 1 (fsf seek) and tape 2"
 "$BIN" restore e2e-file1 3
 "$BIN" restore e2e-file4 3   # archive_id 4: exercises mt fsf positioning
