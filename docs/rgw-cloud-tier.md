@@ -1,10 +1,12 @@
 # Ceph RGW lifecycle cloud tier → tapeberg
 
-**Status: PoC validated for lifecycle transition and RGW-driven restore**
-on a Ceph development build (`023110b`, `vampire`) against tapeberg
-`e49eb1a`. The #91-#94 fixes are merged; #95 tracks the remaining
-retry/restart tests and the final compatibility matrix. It is not a
-supported production configuration until #95 completes.
+**Status: tested end-to-end** on Ceph development build `023110b`
+(`vampire`, `c023110b001d9dd70493b026d8b5375f5f4b2e21`) against tapeberg
+`34fab8e42f754755a97fde73ebcc5143ad654520` (which includes #91-#94),
+on 2026-12-05. Lifecycle transition, forced lost-response retry,
+multipart, abort/retry, restore, RGW restart, and the durability gate
+all passed. It is not a supported production configuration; use the
+operational gates below.
 
 ## What this integration does
 
@@ -87,43 +89,66 @@ Then add a lifecycle rule whose final transition uses `TAPE`:
 </LifecycleConfiguration>
 ```
 
-## Compatibility assessment
+## Compatibility matrix (tested)
 
-| Area | Assessment |
+| Area | Result |
 |---|---|
 | Path-style S3, SigV4, bucket create/head | Validated |
-| Single PUT | Validated; metadata and idempotency gaps below |
-| Multipart upload | Validated with a 40 MiB object (2 parts) |
+| Single PUT | Validated; metadata and idempotency fixes in place (#91, #92) |
+| Multipart upload | Validated with a 40 MiB object (2 parts), including abort/retry |
 | `RestoreObject` 202 with empty body | Validated |
 | `RestoreAlreadyInProgress` error body | RGW treats it as success |
-| `x-amz-restore` polling on HEAD | Validated |
+| `x-amz-restore` polling on HEAD | Validated, including after an RGW restart |
 | GLACIER GET returning 403 `InvalidObjectState` | Matches the glacier-tier model |
-| User metadata (`x-amz-meta-*`) | Fixed: persisted on PUT/multipart and returned on HEAD/GET (#91) |
-| Duplicate/retried PUT | Fixed for RGW-marked cloud-tier requests; normal buckets keep 409 (#92) |
-| Single-part GLACIER HEAD `Content-Length` | Fixed: set on every GLACIER HEAD path (#93) |
-| Durability at PUT acknowledgment | Handoff defined: PUT stays buffered; gate source deletion on `tapeberg verify` (#94) |
+| User metadata (`x-amz-meta-*`) | Validated: source markers and user metadata survive PUT/multipart and HEAD/GET (#91) |
+| Duplicate/retried PUT | Validated: a dropped cloud-tier response was retried by RGW; one object, existing ETag returned; normal clients keep 409 (#92) |
+| Single-part GLACIER HEAD `Content-Length` | Validated on every GLACIER HEAD path (#93) |
+| Durability at PUT acknowledgment | Validated gate: `verify` is pending before the worker and safe after; restored objects remain safe (#94) |
 
 ## PoC results
 
-Tested with a scratch vstart RGW and a scratch tapeberg
-catalog/buffer/VTL pool. No production data.
+Tested on 2026-12-05 with a scratch vstart RGW
+(`c023110b001d9dd70493b026d8b5375f5f4b2e21`, `vampire`) and a scratch
+tapeberg catalog/buffer/VTL pool at
+`34fab8e42f754755a97fde73ebcc5143ad654520`. No production data.
 
-- **Single-part object:** a real bucket lifecycle rule transitioned it
-  to the cloud tier. RGW showed a `TAPE` stub; tapeberg held the object
-  as STANDARD until a worker pass, then GLACIER. RGW `RestoreObject`
-  returned 202, HEAD showed `ongoing-request="true"`, and after the
-  tapeberg restore completed RGW served the original bytes with
-  `ongoing-request="false"` and an expiry.
-- **Multipart object:** a 40 MiB object transitioned as two parts (32
-  MiB + 8 MiB), archived to tape, restored through RGW, and matched by
-  sha256. The ETag changed from the source MD5 to tapeberg's
-  multipart ETag (`...-2`), a fidelity consequence of the metadata gap
-  (#91).
-- **Gaps:** the original PoC reproduced #91-#94. The metadata,
-  idempotent PUT, and HEAD fixes are merged; #94 adds the
-  `tapeberg verify` durability gate. Forced lost-response retry, RGW
-  restart during an in-progress restore, and lifecycle source-deletion
-  gating remain for #95.
+- **Single-part lifecycle + restore:** a real bucket rule transitioned
+  `poc/hello.txt` to TAPE. tapeberg held it as STANDARD with
+  `x-amz-meta-poc: keepme` and the `rgwx-source-*` markers until a
+  worker pass, then GLACIER. `tapeberg verify` exited 1 before the
+  worker (`pending`, 0/1 parts) and 0 after (`safe`, 1/1). RGW
+  `RestoreObject` returned 202 with an empty body; HEAD showed
+  `ongoing-request="true"`, then `ongoing-request="false"` with an
+  expiry. RGW served the original bytes, ETag, and user metadata.
+- **Multipart object:** a 40 MiB object transitioned as two parts and
+  archived to TB0001L5. Verify showed `parts_required=2,
+  parts_placed=0` before the worker and `2/2`, `safe`, after. RGW
+  restore returned both parts; sha256
+  `c31fd4cf69de8d90a481e60c52b5a3ca249066a49d3cbfa7f57726a87bae0a0c`
+  matched the source. The served ETag is tapeberg's multipart ETag
+  (`f22eb2dc055a72db63e16bc4a67b5b23-2`); the source MD5 is preserved
+  in `rgwx-source-etag`, so compare bytes/sha256, not ETag equality.
+- **Forced lost-response retry:** a scratch proxy forwarded the
+  cloud-tier PUT, read the upstream 200, then dropped the response.
+  RGW retried: it HEADed the remote object, re-PUT the same bytes,
+  and tapeberg returned the existing ETag. Exactly one
+  `poc/retry.txt` object existed, with metadata; verify was safe after
+  the worker.
+- **Multipart abort/retry:** a cloud-tier upload was aborted with 204,
+  re-initiated under the same logical key, and completed with 200.
+  After the worker, verify was safe and CLI restore/get returned the
+  original bytes.
+- **RGW restart during restore:** RGW was restarted while a restore
+  was pending in tapeberg. On this Ceph build, HEAD still showed
+  `ongoing-request="true"` after the restart; the worker completed the
+  restore, RGW reported `ongoing-request="false"`, and the 20 MiB
+  object's sha256
+  `23b935837447daf3a92772cc44602d93ef96f747a1c9142aab559e10d993a3a7`
+  matched the source.
+- **Durability gate:** `tapeberg verify rgw-tape poc/ --json` finished
+  with `objects=5, safe=5, unsafe=0, durable=true`. Restored objects
+  appear as STANDARD but remain safe because their tape placements are
+  intact.
 
 ## Known gaps and fixes
 
@@ -153,7 +178,7 @@ single-part path did not, and Go's `net/http` does not add it for a
 body-less HEAD. RGW reads `CONTENT_LENGTH` for size accounting in some
 paths. HEAD now sets it on every GLACIER path.
 
-### 4. PUT acknowledgment is not tape durability (#94 — handoff defined)
+### 4. PUT acknowledgment is not tape durability (#94 — validated)
 
 Tapeberg returns 200 after buffering. RGW may delete its source after
 that acknowledgment, while the worker archives asynchronously. A
@@ -180,24 +205,24 @@ tapeberg verify <bucket> [prefix] [--json] [--all]
 - A prefix with no matching objects is reported as 0 objects. Treat
   that as an operator error if you expected data there.
 
-## PoC plan
+## Test matrix (completed)
 
-Use a scratch RGW (vstart on the Ceph build host) and a scratch
-tapeberg catalog/buffer. No production data (#95).
+The 2026-12-05 run covered the full matrix against the scratch RGW and
+VTL-backed tapeberg catalog:
 
-1. Small single-part transition; verify remote bytes, ETag, and HEAD.
-2. Force a retry (drop the response or restart RGW) to expose the
-   duplicate-PUT and metadata idempotency behavior (#91, #92).
-3. Object above `multipart_sync_threshold`; verify parts and complete;
-   exercise abort/retry.
-4. RGW `RestoreObject` -> poll `HeadObject` -> GET; byte-compare and
-   check ETag/mtime/metadata (#91, #93).
-5. Restart RGW while a restore is in progress; restore-state persistence
-   is version-dependent.
-6. A real bucket lifecycle rule with the cloud class last; only allow
-   source deletion after the durability check (#94).
-7. Record the Ceph version and tapeberg commit, with synthetic names in
-   logs and reports.
+1. Small single-part transition; remote bytes, ETag, metadata, and HEAD.
+2. Forced lost-response retry through a proxy; RGW retried and the
+   duplicate PUT was idempotent (#91, #92).
+3. A 40 MiB object above `multipart_sync_threshold`; parts, complete,
+   abort, and re-initiation.
+4. RGW `RestoreObject` -> poll `HeadObject` -> GET; byte/sha256 compare
+   and ETag/mtime/metadata checks (#91, #93).
+5. RGW restart while a restore was in progress; state persisted on
+   `023110b` and the restore completed after the worker pass.
+6. Real bucket lifecycle rules with the cloud class last; source
+   deletion is gated on `tapeberg verify` exiting 0 (#94).
+7. Ceph version and tapeberg commit recorded above, with synthetic
+   bucket/key names in the captured results.
 
 ## Operational notes
 
@@ -206,6 +231,10 @@ tapeberg catalog/buffer. No production data (#95).
 - `tapeberg verify <bucket> [prefix]` is the handoff gate. Do not let
   lifecycle delete source data until it exits 0; a PUT 200 only means
   the object reached the buffer.
+- Multipart transitions can change the served ETag because part
+  boundaries differ. The source ETag is preserved in
+  `x-amz-meta-rgwx-source-etag`; compare restored bytes/sha256, not
+  ETag equality.
 - Restores are asynchronous and can take minutes or longer on tape.
   Prefer explicit `RestoreObject` over read-through for tape-backed
   objects; `rgw_read_through_timeout_ms` defaults to 10 seconds.
