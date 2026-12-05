@@ -132,13 +132,16 @@ func bucketIDByName(db dbi, name string) (int64, error) {
 	return id, err
 }
 
-func createBucketIfAbsent(db *sql.DB, name, pool string, owner int64) error {
-	return insertBucket(db, name, pool, owner)
+func createBucketIfAbsent(db *sql.DB, name, pool string, owner int64, ownerUID string) error {
+	return insertBucket(db, name, pool, owner, ownerUID)
 }
 
-func insertBucket(db *sql.DB, name, pool string, owner int64) error {
-	_, err := db.Exec(`INSERT INTO buckets (name, pool, owner_id) VALUES ($1, $2, NULLIF($3,0))
-		ON CONFLICT (name) DO NOTHING`, name, pool, owner)
+func insertBucket(db *sql.DB, name, pool string, owner int64, ownerUID string) error {
+	if ownerUID == "" {
+		ownerUID = "system"
+	}
+	_, err := db.Exec(`INSERT INTO buckets (name, pool, owner_id, owner_uid) VALUES ($1, $2, NULLIF($3,0), $4)
+		ON CONFLICT (name) DO NOTHING`, name, pool, owner, ownerUID)
 	return err
 }
 
@@ -414,16 +417,19 @@ func activeRetrieve(db *sql.DB, objectID int64) (state string, expires time.Time
 }
 
 // insertObject records an already-staged disk copy as a STANDARD object.
-func insertObject(db dbi, bucket, key string, size int64, sha256hex, etag, diskPath string, owner int64, meta map[string]string) (*Object, error) {
+func insertObject(db dbi, bucket, key string, size int64, sha256hex, etag, diskPath string, owner int64, ownerUID string, meta map[string]string) (*Object, error) {
 	bid, err := bucketIDByName(db, bucket)
 	if err != nil {
 		return nil, err
 	}
+	if ownerUID == "" {
+		ownerUID = "system"
+	}
 	o := &Object{Key: key, Size: size, SHA256: sha256hex, Etag: etag, StorageClass: "STANDARD", DiskPath: diskPath, OwnerID: owner, Metadata: meta}
 	err = db.QueryRow(`
-		INSERT INTO objects (bucket_id, key, upload_key, size_bytes, sha256, etag, storage_class, disk_path, owner_id, user_metadata)
-		VALUES ($1, $2, $2, $3, $4, NULLIF($5,''), 'STANDARD', $6, NULLIF($7, 0), $8::jsonb) RETURNING id`,
-		bid, key, size, sha256hex, etag, diskPath, owner, encodeUserMetadata(meta)).Scan(&o.ID)
+		INSERT INTO objects (bucket_id, key, upload_key, size_bytes, sha256, etag, storage_class, disk_path, owner_id, owner_uid, user_metadata)
+		VALUES ($1, $2, $2, $3, $4, NULLIF($5,''), 'STANDARD', $6, NULLIF($7, 0), $9, $8::jsonb) RETURNING id`,
+		bid, key, size, sha256hex, etag, diskPath, owner, encodeUserMetadata(meta), ownerUID).Scan(&o.ID)
 	if isUniqueViolation(err) {
 		return nil, fmt.Errorf("object %q already exists (v0 has no overwrite)", key)
 	}
@@ -567,9 +573,24 @@ func setArchivePending(db *sql.DB, reqID int64) error {
 	return err
 }
 
-func markArchiveWritten(db *sql.DB, reqID int64) error {
-	_, err := db.Exec(`UPDATE archive_requests SET state='written', written_at=now(), updated_at=now() WHERE id=$1`, reqID)
-	return err
+func markArchiveWritten(db *sql.DB, reqID int64, bill bool) error {
+	if !bill {
+		_, err := db.Exec(`UPDATE archive_requests SET state='written', written_at=now(), updated_at=now()
+			WHERE id=$1 AND state <> 'written'`, reqID)
+		return err
+	}
+	return withTx(db, func(tx *sql.Tx) error {
+		res, err := tx.Exec(`UPDATE archive_requests SET state='written', written_at=now(), updated_at=now()
+			WHERE id=$1 AND state <> 'written'`, reqID)
+		if err != nil {
+			return err
+		}
+		n, _ := res.RowsAffected()
+		if n > 0 {
+			return recordArchiveRequestUsage(tx, time.Now(), reqID)
+		}
+		return nil
+	})
 }
 
 func failArchive(db *sql.DB, reqID int64, msg string) error {
@@ -987,14 +1008,17 @@ type PartRow struct {
 // instead of re-resolving the bucket per part, so re-binding the
 // bucket mid-upload cannot split one object's tape files across two
 // pools (which made every restore of it fail on errSpansPools).
-func createUpload(db dbi, bucket, key, uploadKey, uploadID string, owner int64, pool string, meta map[string]string) error {
+func createUpload(db dbi, bucket, key, uploadKey, uploadID string, owner int64, ownerUID, pool string, meta map[string]string) error {
 	bid, err := bucketIDByName(db, bucket)
 	if err != nil {
 		return err
 	}
-	_, err = db.Exec(`INSERT INTO objects (bucket_id, key, upload_key, size_bytes, storage_class, upload_id, owner_id, pool, user_metadata)
-		VALUES ($1, $2, $3, 0, 'STANDARD', $4, NULLIF($5, 0), $6, $7::jsonb)`,
-		bid, key, uploadKey, uploadID, owner, pool, encodeUserMetadata(meta))
+	if ownerUID == "" {
+		ownerUID = "system"
+	}
+	_, err = db.Exec(`INSERT INTO objects (bucket_id, key, upload_key, size_bytes, storage_class, upload_id, owner_id, owner_uid, pool, user_metadata)
+		VALUES ($1, $2, $3, 0, 'STANDARD', $4, NULLIF($5, 0), $8, $6, $7::jsonb)`,
+		bid, key, uploadKey, uploadID, owner, pool, encodeUserMetadata(meta), ownerUID)
 	return err
 }
 
@@ -1211,16 +1235,17 @@ func multipartTapeFiles(db *sql.DB, objectID int64) ([]PartTapeFile, error) {
 }
 
 type RetrieveReq struct {
-	ID       int64
-	ObjectID int64
-	Key      string
-	SHA256   string
-	PinDays  int
+	ID         int64
+	ObjectID   int64
+	Key        string
+	SHA256     string
+	PinDays    int
+	ObjectSize int64
 }
 
 func pendingRetrieves(db *sql.DB, pool string) ([]RetrieveReq, error) {
 	rows, err := db.Query(`
-		SELECT r.id, r.object_id, o.key, COALESCE(o.sha256, ''), r.pin_days
+		SELECT r.id, r.object_id, o.key, COALESCE(o.sha256, ''), r.pin_days, o.size_bytes
 		FROM retrieve_requests r JOIN objects o ON o.id = r.object_id
 		WHERE r.state = 'pending' AND r.pool = $1 ORDER BY r.requested_at`, pool)
 	if err != nil {
@@ -1230,7 +1255,7 @@ func pendingRetrieves(db *sql.DB, pool string) ([]RetrieveReq, error) {
 	var out []RetrieveReq
 	for rows.Next() {
 		var r RetrieveReq
-		if err := rows.Scan(&r.ID, &r.ObjectID, &r.Key, &r.SHA256, &r.PinDays); err != nil {
+		if err := rows.Scan(&r.ID, &r.ObjectID, &r.Key, &r.SHA256, &r.PinDays, &r.ObjectSize); err != nil {
 			return nil, err
 		}
 		out = append(out, r)
@@ -1269,17 +1294,48 @@ func setRetrieveState(db *sql.DB, reqID int64, state string) error {
 	return err
 }
 
-func failRetrieve(db *sql.DB, reqID int64, msg string) error {
-	_, err := db.Exec(`UPDATE retrieve_requests SET state='failed', error=$2, updated_at=now() WHERE id=$1`, reqID, msg)
-	return err
+func failRetrieve(db *sql.DB, reqID int64, msg string, bill bool) error {
+	if !bill {
+		_, err := db.Exec(`UPDATE retrieve_requests SET state='failed', error=$2, updated_at=now() WHERE id=$1`, reqID, msg)
+		return err
+	}
+	return withTx(db, func(tx *sql.Tx) error {
+		res, err := tx.Exec(`UPDATE retrieve_requests SET state='failed', error=$2, updated_at=now() WHERE id=$1`, reqID, msg)
+		if err != nil {
+			return err
+		}
+		n, _ := res.RowsAffected()
+		if n > 0 {
+			return recordRestoreUsage(tx, time.Now(), reqID, usageDelta{RestoreFailed: 1})
+		}
+		return nil
+	})
 }
 
-func restoreComplete(db *sql.DB, reqID int64, expires time.Time) error {
-	_, err := db.Exec(`
-		UPDATE retrieve_requests
-		SET state='restored', restored_at=now(), expires_at=$2, updated_at=now()
-		WHERE id=$1`, reqID, expires)
-	return err
+func restoreComplete(db *sql.DB, reqID int64, expires time.Time, bytesRestored int64, bill bool) error {
+	if !bill {
+		_, err := db.Exec(`
+			UPDATE retrieve_requests
+			SET state='restored', restored_at=now(), expires_at=$2, updated_at=now()
+			WHERE id=$1`, reqID, expires)
+		return err
+	}
+	return withTx(db, func(tx *sql.Tx) error {
+		res, err := tx.Exec(`
+			UPDATE retrieve_requests
+			SET state='restored', restored_at=now(), expires_at=$2, updated_at=now()
+			WHERE id=$1`, reqID, expires)
+		if err != nil {
+			return err
+		}
+		n, _ := res.RowsAffected()
+		if n > 0 {
+			return recordRestoreUsage(tx, time.Now(), reqID, usageDelta{
+				BytesRestored: bytesRestored, RestoreSuccessful: 1,
+			})
+		}
+		return nil
+	})
 }
 
 // ---- pin expiry sweep ----

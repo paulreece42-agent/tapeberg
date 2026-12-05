@@ -73,7 +73,7 @@ func cmdBackupCatalog(cfg Config, timeoutMin int) error {
 	defer db.Close()
 
 	// The backup bucket is system-owned (owner 0) in this rig's pool.
-	if err := createBucketIfAbsent(db, catalogBackupBucket, cfg.Pool, 0); err != nil {
+	if err := createBucketIfAbsent(db, catalogBackupBucket, cfg.Pool, 0, "system"); err != nil {
 		return fmt.Errorf("ensuring bucket %s: %w", catalogBackupBucket, err)
 	}
 	pool, err := bucketPool(db, catalogBackupBucket)

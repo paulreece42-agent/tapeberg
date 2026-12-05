@@ -57,14 +57,15 @@ above only on a fresh database.
 |---|---|---|
 | `tape_pools` | 0001, EC 0010 | Named tape sets (CTA's tape pool). `ec_k`/`ec_m` = the pool's RAIT policy (NULL = single copy). |
 | `tapes` | 0001 | Media inventory: barcode, `pool_id`, `state`, `capacity_bytes` (hint), `written_bytes`. `state`: `active` → writable; `full` → reads + repack source only; `retired` → emptied by repack, ignored by the scheduler; `lost` → reserved. |
-| `buckets` | 0001, `pool` 0006, `owner_id` 0008 | S3 namespace. `pool` = the tape pool new archives in this bucket go to (free text, not a foreign key). |
-| `objects` | 0001, +0007/0008/0009/0010/0011 | Keys, sizes, `sha256`, `etag` (S3 wire ETag), `storage_class`, `disk_path` (node-local staged/restored copy; NULL = tape-only), `upload_id` (open multipart), `owner_id`, `deleted_at` (tombstone), frozen `ec_k`/`ec_m`. Live keys are unique per bucket; tombstoned rows are not. |
+| `buckets` | 0001, `pool` 0006, `owner_id` 0008, `owner_uid` 0016 | S3 namespace. `pool` = the tape pool new archives in this bucket go to (free text, not a foreign key). `owner_uid` snapshots the principal for usage accounting. |
+| `objects` | 0001, +0007/0008/0009/0010/0011, `owner_uid` 0016 | Keys, sizes, `sha256`, `etag` (S3 wire ETag), `storage_class`, `disk_path` (node-local staged/restored copy; NULL = tape-only), `upload_id` (open multipart), `owner_id`, `owner_uid`, `deleted_at` (tombstone), frozen `ec_k`/`ec_m`. Live keys are unique per bucket; tombstoned rows are not. |
 | `object_parts` | 0007 | Multipart parts: size, `md5` (part ETag), `sha256` (restore verify), node-local `disk_path`. |
 | `object_shards` | 0010 | Per-shard `sha256` for RAIT objects, keyed by (object, part, shard). |
 | `tape_files` | 0001, +0003/0007/0010 | Placement: which tape, `archive_id` (Tapeberg's per-tape sequence), `physical_file` (true filemark position — real media can carry foreign files), `part_number`, `shard_number`. A restore walks these. |
 | `archive_requests` | 0001, `pool` 0005, `part_number` 0007 | Write queue: `pending` → `assigned` → `written`, or `failed`/`cancelled`. `pool` decides which worker drains it. |
 | `retrieve_requests` | 0001, `expired` 0002, `pool` 0005 | Glacier RestoreObject jobs: `pending` → `waiting_for_media` (manual changer) → `restoring` → `restored` (pinned until `expires_at`) → `expired`, or `failed`/`cancelled`. |
 | `s3_users`, `s3_keys` | 0008 | RGW-style users (uid, full name, email, admin, suspended) and their access/secret key pairs. |
+| `usage_rollup` | 0016 | Hourly per-user/per-bucket/category counters: request bytes/ops, archive/restore bytes, restore outcomes. The S3 process flushes an in-memory rollup; the worker writes archive/restore counters in its state-transition transactions. |
 | `schema_migrations` | 0001 | Applied versions — see the bookkeeping caveat above. |
 
 ## Conventions

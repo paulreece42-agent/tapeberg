@@ -60,6 +60,8 @@ tapeberg get file.tar > out       # errors InvalidObjectState until restored
 tapeberg rm file.tar              # soft delete (tape bytes reclaimed by repack)
 tapeberg status
 tapeberg verify rgw-tape --json  # gate RGW source deletion on tape placement (exit 1 if any object is not durable)
+tapeberg usage show --uid alice --bucket photos --start-date 2026-12-01T00:00:00Z
+tapeberg usage trim --start-date 2026-01-01T00:00:00Z --end-date 2026-02-01T00:00:00Z
 tapeberg ack TB0003L5             # manual changer: "tape is in the drive"
 tapeberg tape add TB0004L5 1500GB # register media into $TAPEBERG_POOL (or --pool P)
 tapeberg tape ls                  # tapes: pool, state, live/dead bytes
@@ -81,6 +83,14 @@ worker archives it, and a GLACIER object with a missing placement is
 `incomplete`. The command exits 0 only when every matching object is
 safe, so a script can gate RGW source deletion on it. `--json` emits
 the full report; `--all` also prints safe objects in the human form.
+
+`tapeberg usage show` emits hourly per-user/per-bucket usage JSON for
+an external billing system: S3 bytes/ops, archive/restore bytes,
+restore outcomes, and storage byte-hours. `tapeberg usage trim`
+deletes imported rollups. Billing is on by default; `billing = false`
+(or `TAPEBERG_BILLING=false`) skips accounting writes on busy nodes,
+and `billing_flush_seconds` controls the in-memory flush interval
+(default 300). See [docs/usage.md](docs/usage.md).
 
 ## Pools, buckets and drives
 
