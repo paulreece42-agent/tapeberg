@@ -37,6 +37,16 @@ type Config struct {
 	// sync with the search_path the rest of the binary uses.
 	Schema string
 	Auth   string // auth backend: builtin (default), ldap/ad later
+	// Billing enables hourly per-user/per-bucket usage rollups for
+	// external billing. It defaults to true; false skips all usage
+	// writes in the S3 endpoint and worker (existing rollups stay
+	// readable with `tapeberg usage`).
+	Billing bool
+	// BillingFlushSeconds is how long the S3 process aggregates request
+	// counters in memory before flushing a batch to the catalog. A
+	// graceful shutdown flushes immediately; SIGKILL can lose the
+	// current interval.
+	BillingFlushSeconds int
 	// RepackThreshold is the dead-bytes percentage that makes the
 	// worker rewrite a tape (CTA-style repack). 0 disables.
 	RepackThreshold int
@@ -283,7 +293,7 @@ func archiveOne(db *sql.DB, cfg Config, ch Changer, req *ArchiveReq) error {
 			WHERE object_id=$1 AND part_number=$2`, req.ObjectID, req.PartNumber).Scan(&curPath)
 		if live == 0 || (curPath != "" && curPath != req.DiskPath) {
 			logf(slog.LevelWarn, "worker: %s part %d superseded mid-write (re-uploaded) — its tape copy becomes dead space", req.Key, req.PartNumber)
-			if err := markArchiveWritten(db, req.ID); err != nil && !errors.Is(err, ErrNotFound) {
+			if err := markArchiveWritten(db, req.ID, false); err != nil && !errors.Is(err, ErrNotFound) {
 				return err
 			}
 			_ = os.Remove(req.DiskPath)
@@ -296,7 +306,7 @@ func archiveOne(db *sql.DB, cfg Config, ch Changer, req *ArchiveReq) error {
 		if err := addTapeWritten(db, tape.ID, req.Size); err != nil {
 			return err
 		}
-		if err := markArchiveWritten(db, req.ID); err != nil {
+		if err := markArchiveWritten(db, req.ID, cfg.Billing); err != nil {
 			return err
 		}
 		// The part left the disk buffer — its catalog path must go
@@ -361,7 +371,7 @@ func drainRestores(db *sql.DB, cfg Config, ch Changer) error {
 			if !errors.Is(err, errSpansPools) {
 				return err // transient: leave the request pending for the next run
 			}
-			if ferr := failRetrieve(db, req.ID, err.Error()); ferr != nil {
+			if ferr := failRetrieve(db, req.ID, err.Error(), cfg.Billing); ferr != nil {
 				return ferr // never spin on a request we couldn't fail
 			}
 			continue
@@ -400,13 +410,13 @@ func restoreOne(db *sql.DB, cfg Config, ch Changer, req *RetrieveReq) error {
 		if !errors.Is(err, ErrNotFound) {
 			return err
 		}
-		if ferr := failRetrieve(db, req.ID, "no tape placement (upload incomplete?)"); ferr != nil {
+		if ferr := failRetrieve(db, req.ID, "no tape placement (upload incomplete?)", cfg.Billing); ferr != nil {
 			return ferr
 		}
 		return nil
 	}
 	if err := ch.Load(tf.Barcode); err != nil {
-		if ferr := failRetrieve(db, req.ID, err.Error()); ferr != nil {
+		if ferr := failRetrieve(db, req.ID, err.Error(), cfg.Billing); ferr != nil {
 			return ferr
 		}
 		return nil
@@ -420,7 +430,7 @@ func restoreOne(db *sql.DB, cfg Config, ch Changer, req *RetrieveReq) error {
 	sha, rerr := readTapeFile(cfg.Drive, tf.PhysicalFile, dst)
 	if rerr != nil {
 		_ = os.Remove(dst)
-		fer := failRetrieve(db, req.ID, rerr.Error())
+		fer := failRetrieve(db, req.ID, rerr.Error(), cfg.Billing)
 		_ = ch.Unload()
 		if fer != nil {
 			return fer
@@ -429,7 +439,7 @@ func restoreOne(db *sql.DB, cfg Config, ch Changer, req *RetrieveReq) error {
 	}
 	if req.SHA256 != "" && sha != req.SHA256 {
 		_ = os.Remove(dst)
-		fer := failRetrieve(db, req.ID, fmt.Sprintf("checksum mismatch: tape %s gave %s, expected %s", tf.Barcode, sha, req.SHA256))
+		fer := failRetrieve(db, req.ID, fmt.Sprintf("checksum mismatch: tape %s gave %s, expected %s", tf.Barcode, sha, req.SHA256), cfg.Billing)
 		_ = ch.Unload()
 		if fer != nil {
 			return fer
@@ -439,7 +449,7 @@ func restoreOne(db *sql.DB, cfg Config, ch Changer, req *RetrieveReq) error {
 	if err := objectToStandard(db, req.ObjectID, dst); err != nil {
 		return err
 	}
-	if err := restoreComplete(db, req.ID, time.Now().AddDate(0, 0, req.PinDays)); err != nil {
+	if err := restoreComplete(db, req.ID, time.Now().AddDate(0, 0, req.PinDays), req.ObjectSize, cfg.Billing); err != nil {
 		return err
 	}
 	if err := ch.Unload(); err != nil {
@@ -465,7 +475,7 @@ func restoreOneEC(db *sql.DB, cfg Config, ch Changer, req *RetrieveReq, ec *ECCo
 	// default), and the placements live under that part.
 	if err := ecRestorePart(db, cfg, ch, req.ObjectID, 1, ec, size, req.SHA256, dst); err != nil {
 		_ = os.Remove(dst)
-		if ferr := failRetrieve(db, req.ID, "RAIT restore: "+err.Error()); ferr != nil {
+		if ferr := failRetrieve(db, req.ID, "RAIT restore: "+err.Error(), cfg.Billing); ferr != nil {
 			return ferr
 		}
 		return nil
@@ -473,7 +483,7 @@ func restoreOneEC(db *sql.DB, cfg Config, ch Changer, req *RetrieveReq, ec *ECCo
 	if err := objectToStandard(db, req.ObjectID, dst); err != nil {
 		return err
 	}
-	if err := restoreComplete(db, req.ID, time.Now().AddDate(0, 0, req.PinDays)); err != nil {
+	if err := restoreComplete(db, req.ID, time.Now().AddDate(0, 0, req.PinDays), req.ObjectSize, cfg.Billing); err != nil {
 		return err
 	}
 	logf(slog.LevelInfo, "worker: restored %s from RAIT %d+%d stripe (pinned %d days)", req.Key, ec.K, ec.M, req.PinDays)
@@ -498,7 +508,7 @@ func restoreMultipart(db *sql.DB, cfg Config, ch Changer, req *RetrieveReq) erro
 		return err
 	}
 	if len(parts) == 0 {
-		if ferr := failRetrieve(db, req.ID, "multipart object has no tape placement (upload incomplete?)"); ferr != nil {
+		if ferr := failRetrieve(db, req.ID, "multipart object has no tape placement (upload incomplete?)", cfg.Billing); ferr != nil {
 			return ferr
 		}
 		return nil
@@ -512,6 +522,7 @@ func restoreMultipart(db *sql.DB, cfg Config, ch Changer, req *RetrieveReq) erro
 	// rewind+fsf per part would re-shoe the drive for minutes.
 	cur := int64(0)
 	lastBar := ""
+	restoredBytes := int64(0)
 	for i := range parts {
 		p := &parts[i]
 		// A part may already be on disk (still buffered or pinned).
@@ -522,7 +533,7 @@ func restoreMultipart(db *sql.DB, cfg Config, ch Changer, req *RetrieveReq) erro
 		}
 		if p.Barcode != lastBar {
 			if err := ch.Load(p.Barcode); err != nil {
-				if ferr := failRetrieve(db, req.ID, err.Error()); ferr != nil {
+				if ferr := failRetrieve(db, req.ID, err.Error(), cfg.Billing); ferr != nil {
 					return ferr
 				}
 				return nil
@@ -534,7 +545,7 @@ func restoreMultipart(db *sql.DB, cfg Config, ch Changer, req *RetrieveReq) erro
 		sha, newCur, rerr := readTapeFileAt(cfg.Drive, p.PhysicalFile, cur, dst)
 		if rerr != nil {
 			_ = os.Remove(dst)
-			fer := failRetrieve(db, req.ID, fmt.Sprintf("part %d: %v", p.Number, rerr))
+			fer := failRetrieve(db, req.ID, fmt.Sprintf("part %d: %v", p.Number, rerr), cfg.Billing)
 			_ = ch.Unload()
 			if fer != nil {
 				return fer
@@ -544,13 +555,14 @@ func restoreMultipart(db *sql.DB, cfg Config, ch Changer, req *RetrieveReq) erro
 		cur = newCur
 		if sha != p.SHA256 {
 			_ = os.Remove(dst)
-			fer := failRetrieve(db, req.ID, fmt.Sprintf("part %d checksum mismatch: tape %s gave %s, expected %s", p.Number, p.Barcode, sha, p.SHA256))
+			fer := failRetrieve(db, req.ID, fmt.Sprintf("part %d checksum mismatch: tape %s gave %s, expected %s", p.Number, p.Barcode, sha, p.SHA256), cfg.Billing)
 			_ = ch.Unload()
 			if fer != nil {
 				return fer
 			}
 			return nil
 		}
+		restoredBytes += p.Size
 		if err := setPartDiskPath(db, req.ObjectID, p.Number, dst); err != nil {
 			return err
 		}
@@ -558,7 +570,7 @@ func restoreMultipart(db *sql.DB, cfg Config, ch Changer, req *RetrieveReq) erro
 	if err := objectToStandardMultipart(db, req.ObjectID); err != nil {
 		return err
 	}
-	if err := restoreComplete(db, req.ID, time.Now().AddDate(0, 0, req.PinDays)); err != nil {
+	if err := restoreComplete(db, req.ID, time.Now().AddDate(0, 0, req.PinDays), restoredBytes, cfg.Billing); err != nil {
 		return err
 	}
 	_ = ch.Unload()
@@ -907,7 +919,7 @@ func ecArchive(db *sql.DB, cfg Config, ch Changer, req *ArchiveReq, ec *ECConfig
 	if err := setObjectEC(db, req.ObjectID, ec.K, ec.M); err != nil {
 		return err
 	}
-	if err := markArchiveWritten(db, req.ID); err != nil {
+	if err := markArchiveWritten(db, req.ID, cfg.Billing); err != nil {
 		return err
 	}
 	if err := setPartDiskPath(db, req.ObjectID, req.PartNumber, ""); err != nil {
@@ -1036,7 +1048,7 @@ func restoreMultipartEC(db *sql.DB, cfg Config, ch Changer, req *RetrieveReq, ec
 		return err
 	}
 	if len(parts) == 0 {
-		if ferr := failRetrieve(db, req.ID, "multipart object has no parts (upload incomplete?)"); ferr != nil {
+		if ferr := failRetrieve(db, req.ID, "multipart object has no parts (upload incomplete?)", cfg.Billing); ferr != nil {
 			return ferr
 		}
 		return nil
@@ -1044,6 +1056,7 @@ func restoreMultipartEC(db *sql.DB, cfg Config, ch Changer, req *RetrieveReq, ec
 	if err := setRetrieveState(db, req.ID, "restoring"); err != nil {
 		return err
 	}
+	restoredBytes := int64(0)
 	for _, p := range parts {
 		// A part may already be on disk (still buffered or pinned).
 		if p.DiskPath != "" {
@@ -1054,11 +1067,12 @@ func restoreMultipartEC(db *sql.DB, cfg Config, ch Changer, req *RetrieveReq, ec
 		dst := filepath.Join(cfg.BufferDir, fmt.Sprintf("part-%d-%05d", req.ObjectID, p.Number))
 		if err := ecRestorePart(db, cfg, ch, req.ObjectID, int64(p.Number), ec, p.Size, p.SHA256, dst); err != nil {
 			_ = os.Remove(dst)
-			if ferr := failRetrieve(db, req.ID, fmt.Sprintf("part %d: %v", p.Number, err)); ferr != nil {
+			if ferr := failRetrieve(db, req.ID, fmt.Sprintf("part %d: %v", p.Number, err), cfg.Billing); ferr != nil {
 				return ferr
 			}
 			return nil
 		}
+		restoredBytes += p.Size
 		if err := setPartDiskPath(db, req.ObjectID, p.Number, dst); err != nil {
 			return err
 		}
@@ -1066,7 +1080,7 @@ func restoreMultipartEC(db *sql.DB, cfg Config, ch Changer, req *RetrieveReq, ec
 	if err := objectToStandardMultipart(db, req.ObjectID); err != nil {
 		return err
 	}
-	if err := restoreComplete(db, req.ID, time.Now().AddDate(0, 0, req.PinDays)); err != nil {
+	if err := restoreComplete(db, req.ID, time.Now().AddDate(0, 0, req.PinDays), restoredBytes, cfg.Billing); err != nil {
 		return err
 	}
 	logf(slog.LevelInfo, "worker: restored %s (%d RAIT %d+%d parts, pinned %d days)",

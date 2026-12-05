@@ -559,6 +559,118 @@ echo "$CRS2" | grep -q OperationAborted || fail "expected OperationAborted 409 f
 # refused, the object that owns the key is untouched and still readable.
 $AWS s3api get-object --bucket vtl --key s3e2e-obj "$WORK/ck-out" >/dev/null || fail "collision check damaged the key owner's object"
 
+say "usage accounting: per-user/per-bucket totals, restore bytes, restart, trim"
+# Two users, separate buckets: usage must be isolated per user and bucket.
+# alice and siteadmin already exist; alice's second key (AK2/SK2) is live.
+bout=$("$BIN" user add bob --full-name "Bob Example" --email bob@example.com 2>&1)
+B_AK=$(echo "$bout" | awk '/^access_key:/{print $2}')
+B_SK=$(echo "$bout" | awk '/^secret_key:/{print $2}')
+[ -n "$B_AK" ] && [ -n "$B_SK" ] || fail "usage: user add bob printed no keys"
+dd if=/dev/urandom of="$WORK/ua" bs=1000 count=1 status=none
+dd if=/dev/urandom of="$WORK/ub" bs=2000 count=1 status=none
+AWS_ACCESS_KEY_ID="$AK2" AWS_SECRET_ACCESS_KEY="$SK2" $AWS s3api create-bucket --bucket usage-alice-bkt >/dev/null || fail "usage: alice create-bucket"
+AWS_ACCESS_KEY_ID="$AK2" AWS_SECRET_ACCESS_KEY="$SK2" $AWS s3api put-object --bucket usage-alice-bkt --key a --body "$WORK/ua" >/dev/null || fail "usage: alice put"
+AWS_ACCESS_KEY_ID="$AK2" AWS_SECRET_ACCESS_KEY="$SK2" $AWS s3api get-object --bucket usage-alice-bkt --key a "$WORK/ua-get" >/dev/null || fail "usage: alice get"
+AWS_ACCESS_KEY_ID="$AK2" AWS_SECRET_ACCESS_KEY="$SK2" $AWS s3api head-object --bucket usage-alice-bkt --key a >/dev/null || fail "usage: alice head"
+if AWS_ACCESS_KEY_ID="$AK2" AWS_SECRET_ACCESS_KEY="$SK2" $AWS s3api get-object --bucket usage-alice-bkt --key missing "$WORK/ua-missing" >/dev/null 2>&1; then
+  fail "usage: missing object should fail"
+fi
+AWS_ACCESS_KEY_ID="$B_AK" AWS_SECRET_ACCESS_KEY="$B_SK" $AWS s3api create-bucket --bucket usage-bob-bkt >/dev/null || fail "usage: bob create-bucket"
+AWS_ACCESS_KEY_ID="$B_AK" AWS_SECRET_ACCESS_KEY="$B_SK" $AWS s3api put-object --bucket usage-bob-bkt --key b --body "$WORK/ub" >/dev/null || fail "usage: bob put"
+AWS_ACCESS_KEY_ID="$B_AK" AWS_SECRET_ACCESS_KEY="$B_SK" $AWS s3api get-object --bucket usage-bob-bkt --key b "$WORK/ub-get" >/dev/null || fail "usage: bob get"
+"$BIN" worker >/dev/null || fail "usage: worker archive"
+# A GLACIER GET is a failed op and must not add bytes_sent.
+if AWS_ACCESS_KEY_ID="$AK2" AWS_SECRET_ACCESS_KEY="$SK2" $AWS s3api get-object --bucket usage-alice-bkt --key a "$WORK/ua-early" >/dev/null 2>&1; then
+  fail "usage: GLACIER GET before restore should fail"
+fi
+AWS_ACCESS_KEY_ID="$AK2" AWS_SECRET_ACCESS_KEY="$SK2" $AWS s3api restore-object --bucket usage-alice-bkt --key a --restore-request Days=1 >/dev/null || fail "usage: alice restore"
+"$BIN" worker >/dev/null || fail "usage: worker restore"
+# Two downloads of one restore: bytes_sent twice, bytes_restored once.
+for n in 1 2; do
+  AWS_ACCESS_KEY_ID="$AK2" AWS_SECRET_ACCESS_KEY="$SK2" $AWS s3api get-object --bucket usage-alice-bkt --key a "$WORK/ua-restored-$n" >/dev/null || fail "usage: restored get $n"
+  cmp "$WORK/ua" "$WORK/ua-restored-$n" || fail "usage: restored bytes $n"
+done
+# Graceful restart flushes the S3 memory buffer; usage must survive it.
+kill -TERM "$SRV_PID"
+wait "$SRV_PID" 2>/dev/null || true
+"$BIN" s3 "$S3L" >"$WORK/srv-usage.log" 2>&1 &
+SRV_PID=$!
+for _ in $(seq 1 50); do curl -s -o /dev/null "http://$S3L/" && break; sleep 0.1; done
+START=$(date -u -d '1 hour ago' +%Y-%m-%dT%H:00:00Z)
+END=$(date -u -d '1 hour' +%Y-%m-%dT%H:00:00Z)
+"$BIN" usage show --uid alice --bucket usage-alice-bkt --start-date "$START" --end-date "$END" > "$WORK/usage-alice.json"
+"$BIN" usage show --uid bob --bucket usage-bob-bkt --start-date "$START" --end-date "$END" > "$WORK/usage-bob.json"
+python3 - "$WORK/usage-alice.json" "$WORK/usage-bob.json" <<'PY' || fail "usage JSON assertions"
+import json, sys
+a = json.load(open(sys.argv[1]))
+b = json.load(open(sys.argv[2]))
+assert a["entries"] and b["entries"], (a, b)
+assert all(e["user"] == "alice" and e["bucket"] == "usage-alice-bkt" for e in a["entries"]), a
+assert all(e["user"] == "bob" and e["bucket"] == "usage-bob-bkt" for e in b["entries"]), b
+ca = {c["category"]: c for e in a["entries"] for c in e["categories"]}
+cb = {c["category"]: c for e in b["entries"] for c in e["categories"]}
+assert ca["put_obj"]["bytes_received"] == 1000, ca
+assert ca["put_obj"]["ops"] == 1 and ca["put_obj"]["successful_ops"] == 1, ca
+# 1 STANDARD GET, 1 GLACIER 403, 1 missing 404, 2 restored GETs.
+assert ca["get_obj"]["ops"] == 5, ca
+assert ca["get_obj"]["successful_ops"] == 3, ca
+assert ca["get_obj"]["bytes_sent"] == 3000, ca
+assert ca["head_obj"]["ops"] == 1, ca
+assert ca["restore_obj"]["restore_requests"] == 1, ca
+assert ca["restore_obj"]["restore_successful"] == 1, ca
+assert ca["restore_obj"]["bytes_restored"] == 1000, ca
+assert ca["archive"]["bytes_archived"] == 1000, ca
+assert cb["put_obj"]["bytes_received"] == 2000, cb
+assert cb["get_obj"]["bytes_sent"] == 2000, cb
+assert cb["archive"]["bytes_archived"] == 2000, cb
+# Summary total equals the sum of the returned entries' counters.
+fields = ("bytes_received","bytes_sent","bytes_restored","bytes_archived",
+          "restore_requests","restore_successful","restore_failed","ops","successful_ops")
+for report in (a, b):
+    cats = [c for e in report["entries"] for c in e["categories"]]
+    for f in fields:
+        assert report["summary"]["total"][f] == sum(c[f] for c in cats), (f, report)
+assert a["summary"]["total"]["storage_bytes"] == 1000, a
+assert a["summary"]["total"]["object_count"] == 1, a
+assert a["summary"]["total"]["storage_byte_hours"] >= 0, a
+print("usage totals OK")
+PY
+"$BIN" usage trim --uid bob --bucket usage-bob-bkt --start-date "$START" --end-date "$END" >/dev/null
+"$BIN" usage show --uid bob --bucket usage-bob-bkt --start-date "$START" --end-date "$END" > "$WORK/usage-bob-trimmed.json"
+"$BIN" usage show --uid alice --bucket usage-alice-bkt --start-date "$START" --end-date "$END" > "$WORK/usage-alice-after.json"
+python3 - "$WORK/usage-bob-trimmed.json" "$WORK/usage-alice-after.json" <<'PY' || fail "usage trim assertions"
+import json, sys
+b = json.load(open(sys.argv[1]))
+a = json.load(open(sys.argv[2]))
+assert b["entries"] == [] and b["summary"]["total"]["ops"] == 0, b
+assert a["entries"] and a["summary"]["total"]["bytes_received"] == 1000, a
+print("usage trim OK")
+PY
+# billing=false: neither the S3 endpoint nor the worker writes rollups.
+kill -TERM "$SRV_PID"
+wait "$SRV_PID" 2>/dev/null || true
+TAPEBERG_BILLING=false "$BIN" s3 "$S3L" >"$WORK/srv-billing-off.log" 2>&1 &
+SRV_PID=$!
+for _ in $(seq 1 50); do curl -s -o /dev/null "http://$S3L/" && break; sleep 0.1; done
+AWS_ACCESS_KEY_ID="$B_AK" AWS_SECRET_ACCESS_KEY="$B_SK" $AWS s3api create-bucket --bucket usage-off-bkt >/dev/null || fail "billing-off: create bucket"
+AWS_ACCESS_KEY_ID="$B_AK" AWS_SECRET_ACCESS_KEY="$B_SK" $AWS s3api put-object --bucket usage-off-bkt --key off --body "$WORK/ub" >/dev/null || fail "billing-off: put"
+TAPEBERG_BILLING=false "$BIN" worker >/dev/null || fail "billing-off: worker"
+kill -TERM "$SRV_PID"
+wait "$SRV_PID" 2>/dev/null || true
+"$BIN" s3 "$S3L" >"$WORK/srv-usage-final.log" 2>&1 &
+SRV_PID=$!
+for _ in $(seq 1 50); do curl -s -o /dev/null "http://$S3L/" && break; sleep 0.1; done
+"$BIN" usage show --bucket usage-off-bkt --start-date "$START" --end-date "$END" > "$WORK/usage-off.json"
+python3 - "$WORK/usage-off.json" <<'PY' || fail "billing-off assertions"
+import json, sys
+r = json.load(open(sys.argv[1]))
+assert r["entries"] == [] and r["summary"]["total"]["ops"] == 0, r
+print("billing=false OK")
+PY
+"$BIN" user rm bob
+export AWS_ACCESS_KEY_ID="$ADM_AK" AWS_SECRET_ACCESS_KEY="$ADM_SK"
+echo "usage accounting: isolated totals, restore bytes, restart persistence, trim, billing toggle"
+
 say "user rm; static key returns"
 "$BIN" user rm alice
 "$BIN" user rm siteadmin

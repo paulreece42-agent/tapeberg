@@ -1,4 +1,4 @@
--- Tapeberg catalog schema, generated from db/migrations/ (0001 … 0015_cloud_tier_idempotency.sql — update when they change).
+-- Tapeberg catalog schema, generated from db/migrations/ (0001 … 0016_usage_accounting.sql — update when they change).
 --
 -- db/migrations/ remains the canonical history; this file is a
 -- convenience for reading the whole schema, diffing across versions, or
@@ -77,7 +77,8 @@ CREATE TABLE buckets (
     name text NOT NULL,
     created_at timestamp with time zone DEFAULT now() NOT NULL,
     pool text DEFAULT 'default'::text NOT NULL,
-    owner_id bigint
+    owner_id bigint,
+    owner_uid text DEFAULT 'system'::text NOT NULL
 );
 
 
@@ -149,6 +150,7 @@ CREATE TABLE objects (
     pool text,
     user_metadata jsonb DEFAULT '{}'::jsonb NOT NULL,
     upload_key text,
+    owner_uid text DEFAULT 'system'::text NOT NULL,
     CONSTRAINT objects_storage_class_check CHECK ((storage_class = ANY (ARRAY['STANDARD'::text, 'GLACIER'::text, 'DEEP_ARCHIVE'::text])))
 );
 
@@ -399,6 +401,27 @@ ALTER SEQUENCE tapes_id_seq OWNED BY tapes.id;
 
 
 --
+-- Name: usage_rollup; Type: TABLE; Schema: -; Owner: -
+--
+
+CREATE TABLE usage_rollup (
+    bucket_hour timestamp with time zone NOT NULL,
+    user_uid text NOT NULL,
+    bucket text NOT NULL,
+    category text NOT NULL,
+    bytes_received bigint DEFAULT 0 NOT NULL,
+    bytes_sent bigint DEFAULT 0 NOT NULL,
+    bytes_restored bigint DEFAULT 0 NOT NULL,
+    bytes_archived bigint DEFAULT 0 NOT NULL,
+    restore_requests bigint DEFAULT 0 NOT NULL,
+    restore_successful bigint DEFAULT 0 NOT NULL,
+    restore_failed bigint DEFAULT 0 NOT NULL,
+    ops bigint DEFAULT 0 NOT NULL,
+    successful_ops bigint DEFAULT 0 NOT NULL
+);
+
+
+--
 -- Name: archive_requests id; Type: DEFAULT; Schema: -; Owner: -
 --
 
@@ -614,6 +637,14 @@ ALTER TABLE ONLY tapes
 
 
 --
+-- Name: usage_rollup usage_rollup_pkey; Type: CONSTRAINT; Schema: -; Owner: -
+--
+
+ALTER TABLE ONLY usage_rollup
+    ADD CONSTRAINT usage_rollup_pkey PRIMARY KEY (bucket_hour, user_uid, bucket, category);
+
+
+--
 -- Name: archive_requests_object_idx; Type: INDEX; Schema: -; Owner: -
 --
 
@@ -737,6 +768,20 @@ CREATE INDEX tapes_pool_idx ON tapes USING btree (pool_id);
 --
 
 CREATE INDEX tapes_state_idx ON tapes USING btree (state);
+
+
+--
+-- Name: usage_rollup_hour_idx; Type: INDEX; Schema: -; Owner: -
+--
+
+CREATE INDEX usage_rollup_hour_idx ON usage_rollup USING btree (bucket_hour);
+
+
+--
+-- Name: usage_rollup_user_bucket_hour_idx; Type: INDEX; Schema: -; Owner: -
+--
+
+CREATE INDEX usage_rollup_user_bucket_hour_idx ON usage_rollup USING btree (user_uid, bucket, bucket_hour);
 
 
 --
