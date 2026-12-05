@@ -643,37 +643,70 @@ func (s *s3srv) putObject(w http.ResponseWriter, r *http.Request, bucket, key st
 	if !canSee(u, owner) {
 		return errS3("NoSuchBucket", "bucket does not exist", http.StatusNotFound)
 	}
-	// Fail fast when the key is taken (issue #59): say 409 on the
-	// request HEADERS, before ingesting one body byte, instead of
-	// buffering the whole object only to reject it at the end. A client
-	// that retries 5x (s3cmd does) otherwise pays the full transfer
-	// again per attempt. The post-ingest check below stays as the race
-	// fallback; a hidden object still falls through to it. A LIVE
-	// PLACEHOLDER (abandoned upload) is reported distinctly (issue #63):
-	// it used to be invisible here too, so the key limbo'd for the TTL
-	// sweep's duration.
-	if prev, err := getAnyObjectIn(s.db, bucket, key); err == nil {
-		if prev.UploadID != "" {
-			return errS3("OperationAborted", "key is in a failed upload's limbo state — delete the key to clear the stranded upload, or wait for the TTL sweep (v0 has no overwrite)", http.StatusConflict)
+	cloudTier := isCloudTierRequest(r.Header)
+	if cloudTier {
+		// A cloud-tier retry may re-PUT a completed key, but not while a
+		// multipart attempt for the same logical key is still open.
+		active, err := activeUploadByKey(s.db, bucket, key)
+		if err != nil {
+			return err
 		}
-		return errS3("OperationAborted", "key exists (v0 has no overwrite)", http.StatusConflict)
-	} else if !errors.Is(err, ErrNotFound) {
-		return err
+		if active {
+			return errS3("OperationAborted", "another upload of this key is already in progress (v0 has no overwrite)", http.StatusConflict)
+		}
+	} else {
+		// Fail fast when the key is taken (issue #59): say 409 on the
+		// request HEADERS, before ingesting one body byte, instead of
+		// buffering the whole object only to reject it at the end. A client
+		// that retries 5x (s3cmd does) otherwise pays the full transfer
+		// again per attempt. The post-ingest check below stays as the race
+		// fallback; a hidden object still falls through to it. A LIVE
+		// PLACEHOLDER (abandoned upload) is reported distinctly (issue #63):
+		// it used to be invisible here too, so the key limbo'd for the TTL
+		// sweep's duration.
+		if prev, err := getAnyObjectIn(s.db, bucket, key); err == nil {
+			if prev.UploadID != "" {
+				return errS3("OperationAborted", "key is in a failed upload's limbo state — delete the key to clear the stranded upload, or wait for the TTL sweep (v0 has no overwrite)", http.StatusConflict)
+			}
+			return errS3("OperationAborted", "key exists (v0 has no overwrite)", http.StatusConflict)
+		} else if !errors.Is(err, ErrNotFound) {
+			return err
+		}
 	}
 	// The bucket's bound pool decides which tape set archives this object.
 	pool, err := bucketPool(s.db, bucket)
 	if err != nil {
 		return notFoundOr(err, "NoSuchBucket", "bucket does not exist")
 	}
-	obj, err := ingestStreamWithMetadata(s.db, s.cfg, bucket, key, requestBody(r), pool, u.ID,
-		userMetadataFromHeader(r.Header))
-	if err != nil {
-		if errors.Is(err, ErrBufferFull) {
-			// 507 on the headers, before the body drains (issue #66):
-			// a 5xx makes s3cmd/rclone back off and retry on their own
-			// until the worker drains the buffer.
-			return errS3("InsufficientStorage", err.Error(), http.StatusInsufficientStorage)
+	meta := userMetadataFromHeader(r.Header)
+	if cloudTier {
+		// Idempotent re-PUT: only an identical object is accepted. The
+		// body is staged so we can compare size and sha256; different
+		// bytes keep the v0 no-overwrite 409.
+		existing, err := getObjectIn(s.db, bucket, key)
+		if err == nil {
+			if !canSee(u, existing.OwnerID) {
+				return errS3("AccessDenied", "access denied", http.StatusForbidden)
+			}
+			return s.putCloudTierExisting(w, r, existing)
 		}
+		if !errors.Is(err, ErrNotFound) {
+			return err
+		}
+	}
+	return s.putNewObject(w, r, bucket, key, pool, u.ID, meta)
+}
+
+// putNewObject stages a new object and records it. Shared by the normal
+// PUT path and cloud-tier PUTs whose key is not yet present.
+func (s *s3srv) putNewObject(w http.ResponseWriter, r *http.Request, bucket, key, pool string, owner int64, meta map[string]string) error {
+	st, err := stageStream(s.cfg, requestBody(r))
+	if err != nil {
+		return stageErr(err)
+	}
+	obj, err := recordStagedObject(s.db, bucket, key, pool, owner, meta, st)
+	if err != nil {
+		_ = os.Remove(st.path)
 		if strings.Contains(err.Error(), "already exists") {
 			return errS3("OperationAborted", "key exists (v0 has no overwrite)", http.StatusConflict)
 		}
@@ -682,6 +715,37 @@ func (s *s3srv) putObject(w http.ResponseWriter, r *http.Request, bucket, key st
 	w.Header().Set("ETag", `"`+obj.etagOf()+`"`)
 	w.WriteHeader(http.StatusOK)
 	return nil
+}
+
+// putCloudTierExisting handles a cloud-tier re-PUT over a completed
+// object. Identical bytes succeed with the existing ETag; different
+// bytes are rejected without touching the stored object.
+func (s *s3srv) putCloudTierExisting(w http.ResponseWriter, r *http.Request, existing *Object) error {
+	if r.ContentLength >= 0 && existing.Size != r.ContentLength {
+		return errS3("OperationAborted", "key exists (v0 has no overwrite)", http.StatusConflict)
+	}
+	st, err := stageStream(s.cfg, requestBody(r))
+	if err != nil {
+		return stageErr(err)
+	}
+	if existing.Size == st.size && strings.EqualFold(existing.SHA256, st.sha256) {
+		_ = os.Remove(st.path)
+		w.Header().Set("ETag", `"`+existing.etagOf()+`"`)
+		w.WriteHeader(http.StatusOK)
+		return nil
+	}
+	_ = os.Remove(st.path)
+	return errS3("OperationAborted", "key exists (v0 has no overwrite)", http.StatusConflict)
+}
+
+func stageErr(err error) error {
+	if errors.Is(err, ErrBufferFull) {
+		// 507 on the headers, before the body drains (issue #66): a 5xx
+		// makes s3cmd/rclone back off and retry on their own until the
+		// worker drains the buffer.
+		return errS3("InsufficientStorage", err.Error(), http.StatusInsufficientStorage)
+	}
+	return err
 }
 
 // setObjectHeaders writes the common object metadata headers.
@@ -734,6 +798,28 @@ func userMetadataFromHeader(h http.Header) map[string]string {
 		md[name] = strings.Join(vals, ",")
 	}
 	return md
+}
+
+// isCloudTierRequest reports whether a request came from RGW's cloud
+// transition path. RGW marks these requests with x-rgw-cloud and the
+// rgwx-source-* metadata set; only those requests get idempotent
+// overwrite semantics (issue #92). Normal client PUTs keep v0's
+// no-overwrite behavior.
+func isCloudTierRequest(h http.Header) bool {
+	if strings.EqualFold(h.Get("x-rgw-cloud"), "true") {
+		return true
+	}
+	md := userMetadataFromHeader(h)
+	return md["rgwx-source-key"] != "" || md["rgwx-source"] == "rgw"
+}
+
+// cloudTierUploadKey is the temporary object key used while a
+// cloud-tier multipart upload is in flight. It keeps the live-key
+// unique index free for the completed object until the new upload
+// proves it is the same bytes; the caller's logical key is stored in
+// objects.upload_key.
+func cloudTierUploadKey(uploadID string) string {
+	return "\x01tapeberg-upload:" + uploadID
 }
 
 func (s *s3srv) getObject(w http.ResponseWriter, r *http.Request, bucket, key string) error {
@@ -1013,19 +1099,32 @@ func (s *s3srv) initiateMultipart(w http.ResponseWriter, r *http.Request, bucket
 	if !canSee(u, owner) {
 		return errS3("NoSuchBucket", "bucket does not exist", http.StatusNotFound)
 	}
-	// v0 has no overwrite; the upload's placeholder object row would
-	// otherwise collide on objects_bucket_key_live_uniq and surface as
-	// a 500. Say 409 like putObject does (issue #37) — and when the
-	// collision is a LIVE PLACEHOLDER (abandoned upload, issue #63),
-	// say so: the raw pq 500 made s3cmd retry forever while the key
-	// stayed stranded until the TTL sweep.
-	if prev, err := getAnyObjectIn(s.db, bucket, key); err == nil {
-		if prev.UploadID != "" {
+	cloudTier := isCloudTierRequest(r.Header)
+	if cloudTier {
+		// Cloud-tier retries may re-initiate over a completed object, but
+		// only one in-flight multipart attempt per logical key is allowed.
+		active, err := activeUploadByKey(s.db, bucket, key)
+		if err != nil {
+			return err
+		}
+		if active {
 			return errS3("OperationAborted", "another upload of this key is already in progress — the previous attempt was abandoned; delete the key to clear it, or wait for the TTL sweep (v0 has no overwrite)", http.StatusConflict)
 		}
-		return errS3("OperationAborted", "key exists (v0 has no overwrite)", http.StatusConflict)
-	} else if !errors.Is(err, ErrNotFound) {
-		return err
+	} else {
+		// v0 has no overwrite; the upload's placeholder object row would
+		// otherwise collide on objects_bucket_key_live_uniq and surface as
+		// a 500. Say 409 like putObject does (issue #37) — and when the
+		// collision is a LIVE PLACEHOLDER (abandoned upload, issue #63),
+		// say so: the raw pq 500 made s3cmd retry forever while the key
+		// stayed stranded until the TTL sweep.
+		if prev, err := getAnyObjectIn(s.db, bucket, key); err == nil {
+			if prev.UploadID != "" {
+				return errS3("OperationAborted", "another upload of this key is already in progress — the previous attempt was abandoned; delete the key to clear it, or wait for the TTL sweep (v0 has no overwrite)", http.StatusConflict)
+			}
+			return errS3("OperationAborted", "key exists (v0 has no overwrite)", http.StatusConflict)
+		} else if !errors.Is(err, ErrNotFound) {
+			return err
+		}
 	}
 	raw := make([]byte, 16)
 	if _, err := rand.Read(raw); err != nil {
@@ -1038,10 +1137,17 @@ func (s *s3srv) initiateMultipart(w http.ResponseWriter, r *http.Request, bucket
 	if err != nil {
 		return notFoundOr(err, "NoSuchBucket", "bucket does not exist")
 	}
+	// Cloud-tier uploads use a temporary row key so the completed object
+	// stays visible until the replacement proves it is identical bytes
+	// at CompleteMultipartUpload. upload_key remains the logical key.
+	storedKey := key
+	if cloudTier {
+		storedKey = cloudTierUploadKey(uploadID)
+	}
 	// The pre-check above narrows the race window to microseconds; if a
 	// concurrent initiate still wins the INSERT, map the unique
 	// violation to the same clean 409 instead of leaking `pq:` text.
-	if err := createUpload(s.db, bucket, key, uploadID, s.user(r).ID, pool,
+	if err := createUpload(s.db, bucket, storedKey, key, uploadID, s.user(r).ID, pool,
 		userMetadataFromHeader(r.Header)); err != nil {
 		if isUniqueViolation(err) {
 			return errS3("OperationAborted", "another upload of this key is already in progress — the previous attempt was abandoned; delete the key to clear it, or wait for the TTL sweep (v0 has no overwrite)", http.StatusConflict)
@@ -1066,7 +1172,7 @@ func (s *s3srv) putPart(w http.ResponseWriter, r *http.Request, bucket, key stri
 	if err != nil || part < 1 || part > 10000 {
 		return errS3("InvalidArgument", "partNumber must be 1-10000", http.StatusBadRequest)
 	}
-	objID, owner, pool, err := objectByUpload(s.db, bucket, key, uploadID)
+	objID, owner, pool, _, err := objectByUpload(s.db, bucket, key, uploadID)
 	if err != nil {
 		return notFoundOr(err, "NoSuchUpload", "upload does not exist")
 	}
@@ -1162,15 +1268,32 @@ type completeMultipartResult struct {
 	ETag     string   `xml:"ETag"`
 }
 
+// multipartETagFromRequest reconstructs the S3 md5-of-md5s ETag from a
+// CompleteMultipartUpload body. Used to recognize an exact replay after
+// the upload already completed (issue #92).
+func multipartETagFromRequest(req completeMultipartXML) string {
+	h := md5.New()
+	for _, lp := range req.Parts {
+		raw, err := hex.DecodeString(strings.Trim(lp.ETag, `"`))
+		if err != nil {
+			return ""
+		}
+		h.Write(raw)
+	}
+	return hex.EncodeToString(h.Sum(nil)) + "-" + strconv.Itoa(len(req.Parts))
+}
+
+func writeCompleteResult(w http.ResponseWriter, r *http.Request, bucket, key, etag string) error {
+	w.Header().Set("Content-Type", "application/xml")
+	return xml.NewEncoder(w).Encode(completeMultipartResult{
+		Xmlns:    s3XMLNS,
+		Location: "http://" + r.Host + "/" + bucket + "/" + key,
+		Bucket:   bucket, Key: key, ETag: etag,
+	})
+}
+
 func (s *s3srv) completeMultipart(w http.ResponseWriter, r *http.Request, bucket, key string) error {
 	uploadID := r.URL.Query().Get("uploadId")
-	objID, owner, _, err := objectByUpload(s.db, bucket, key, uploadID)
-	if err != nil {
-		return notFoundOr(err, "NoSuchUpload", "upload does not exist")
-	}
-	if !canSee(s.user(r), owner) {
-		return errS3("AccessDenied", "access denied", http.StatusForbidden)
-	}
 	body, err := io.ReadAll(io.LimitReader(r.Body, 1<<20))
 	if err != nil {
 		return err
@@ -1181,6 +1304,30 @@ func (s *s3srv) completeMultipart(w http.ResponseWriter, r *http.Request, bucket
 	}
 	if len(req.Parts) == 0 {
 		return errS3("MalformedXML", "no parts listed", http.StatusBadRequest)
+	}
+	objID, owner, _, storedKey, err := objectByUpload(s.db, bucket, key, uploadID)
+	if err != nil {
+		// A retry of the same CompleteMultipartUpload after a successful
+		// completion must be idempotent for cloud-tier objects. The
+		// upload_id is gone, but the completed object's ETag proves the
+		// request is the same one (issue #92).
+		if errors.Is(err, ErrNotFound) {
+			reqETag := multipartETagFromRequest(req)
+			if reqETag != "" {
+				if existing, eerr := getObjectIn(s.db, bucket, key); eerr == nil &&
+					existing.Metadata["rgwx-source-key"] != "" &&
+					strings.EqualFold(existing.Etag, reqETag) {
+					if !canSee(s.user(r), existing.OwnerID) {
+						return errS3("AccessDenied", "access denied", http.StatusForbidden)
+					}
+					return writeCompleteResult(w, r, bucket, key, existing.Etag)
+				}
+			}
+		}
+		return notFoundOr(err, "NoSuchUpload", "upload does not exist")
+	}
+	if !canSee(s.user(r), owner) {
+		return errS3("AccessDenied", "access denied", http.StatusForbidden)
 	}
 	parts, err := listParts(s.db, objID)
 	if err != nil {
@@ -1235,21 +1382,49 @@ func (s *s3srv) completeMultipart(w http.ResponseWriter, r *http.Request, bucket
 				http.StatusBadRequest)
 		}
 	}
-	// v0 has no overwrite: the completed key must be free. This check
-	// MUST come before the unlisted-part drops below, or the 409 a
-	// client can correct (retry with a different key) arrives after we
-	// already destroyed the parts it would retry with (issue #37).
-	if _, err := getObjectIn(s.db, bucket, key); err == nil {
-		return errS3("OperationAborted", "key exists (v0 has no overwrite)", http.StatusConflict)
-	}
 	// S3-style multipart ETag: md5 of the concatenated binary part md5s.
 	h := md5.New()
+	var newSize int64
 	for _, lp := range req.Parts {
 		p := byNumber[lp.PartNumber]
+		newSize += p.Size
 		raw, _ := hex.DecodeString(p.MD5)
 		h.Write(raw)
 	}
 	etag := hex.EncodeToString(h.Sum(nil)) + "-" + strconv.Itoa(len(req.Parts))
+	// A completed key must be free, except for a cloud-tier retry whose
+	// replacement upload proves it is the same bytes. The old object
+	// stays visible until this point; only an identical re-upload is
+	// accepted, and then the duplicate upload is discarded (issue #92).
+	existing, existErr := getObjectIn(s.db, bucket, key)
+	if existErr == nil {
+		if storedKey != key && existing.Size == newSize && strings.EqualFold(existing.Etag, etag) {
+			paths, derr := softDeleteObject(s.db, objID)
+			if derr != nil {
+				return derr
+			}
+			for _, p := range paths {
+				if p != "" {
+					_ = os.Remove(p)
+				}
+			}
+			return writeCompleteResult(w, r, bucket, key, existing.Etag)
+		}
+		return errS3("OperationAborted", "key exists (v0 has no overwrite)", http.StatusConflict)
+	}
+	if !errors.Is(existErr, ErrNotFound) {
+		return existErr
+	}
+	if storedKey != key {
+		// A normal (non-cloud-tier) upload may have claimed the real key
+		// while this cloud-tier attempt was in flight. Do not let the
+		// temporary-key completion collide with it.
+		if _, aerr := getAnyObjectIn(s.db, bucket, key); aerr == nil {
+			return errS3("OperationAborted", "key exists (v0 has no overwrite)", http.StatusConflict)
+		} else if !errors.Is(aerr, ErrNotFound) {
+			return aerr
+		}
+	}
 	// Drops for unlisted parts AND the completion update share one
 	// transaction (issues #34/#36/#37: a crash mid-loop left the
 	// catalog half-dropped; #37 moved the key check earlier, this makes
@@ -1269,7 +1444,7 @@ func (s *s3srv) completeMultipart(w http.ResponseWriter, r *http.Request, bucket
 				}
 			}
 		}
-		return completeUpload(tx, objID, etag)
+		return completeUpload(tx, objID, key, etag)
 	}); terr != nil {
 		return terr
 	}
@@ -1278,17 +1453,12 @@ func (s *s3srv) completeMultipart(w http.ResponseWriter, r *http.Request, bucket
 			_ = os.Remove(op)
 		}
 	}
-	w.Header().Set("Content-Type", "application/xml")
-	return xml.NewEncoder(w).Encode(completeMultipartResult{
-		Xmlns:    s3XMLNS,
-		Location: "http://" + r.Host + "/" + bucket + "/" + key,
-		Bucket:   bucket, Key: key, ETag: etag,
-	})
+	return writeCompleteResult(w, r, bucket, key, etag)
 }
 
 func (s *s3srv) abortMultipart(w http.ResponseWriter, r *http.Request, bucket, key string) error {
 	uploadID := r.URL.Query().Get("uploadId")
-	objID, owner, _, err := objectByUpload(s.db, bucket, key, uploadID)
+	objID, owner, _, _, err := objectByUpload(s.db, bucket, key, uploadID)
 	if err != nil {
 		return notFoundOr(err, "NoSuchUpload", "upload does not exist")
 	}
@@ -1329,7 +1499,7 @@ type listPartsResult struct {
 
 func (s *s3srv) listUploadParts(w http.ResponseWriter, r *http.Request, bucket, key string) error {
 	uploadID := r.URL.Query().Get("uploadId")
-	objID, owner, _, err := objectByUpload(s.db, bucket, key, uploadID)
+	objID, owner, _, _, err := objectByUpload(s.db, bucket, key, uploadID)
 	if err != nil {
 		return notFoundOr(err, "NoSuchUpload", "upload does not exist")
 	}

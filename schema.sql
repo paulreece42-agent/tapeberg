@@ -1,4 +1,4 @@
--- Tapeberg catalog schema, generated from db/migrations/ (0001 … 0014_user_metadata.sql — update when they change).
+-- Tapeberg catalog schema, generated from db/migrations/ (0001 … 0015_cloud_tier_idempotency.sql — update when they change).
 --
 -- db/migrations/ remains the canonical history; this file is a
 -- convenience for reading the whole schema, diffing across versions, or
@@ -148,6 +148,7 @@ CREATE TABLE objects (
     etag text,
     pool text,
     user_metadata jsonb DEFAULT '{}'::jsonb NOT NULL,
+    upload_key text,
     CONSTRAINT objects_storage_class_check CHECK ((storage_class = ANY (ARRAY['STANDARD'::text, 'GLACIER'::text, 'DEEP_ARCHIVE'::text])))
 );
 
@@ -659,6 +660,13 @@ CREATE INDEX objects_class_idx ON objects USING btree (storage_class);
 --
 
 CREATE UNIQUE INDEX objects_upload_id_idx ON objects USING btree (upload_id) WHERE (upload_id IS NOT NULL);
+
+
+--
+-- Name: objects_upload_key_idx; Type: INDEX; Schema: -; Owner: -
+--
+
+CREATE INDEX objects_upload_key_idx ON objects USING btree (bucket_id, upload_key) WHERE ((upload_id IS NOT NULL) AND (deleted_at IS NULL));
 
 
 --

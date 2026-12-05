@@ -275,6 +275,52 @@ $AWS s3api get-object --bucket vtl --key s3e2e-mp-big --range bytes=100000000-10
 dd if="$WORK/big" bs=1 skip=100000000 count=10001 status=none of="$WORK/mp-range-expected"
 cmp "$WORK/mp-range-expected" "$WORK/mp-range" || fail "ranged merge differs"
 
+say "cloud-tier idempotency: same-bytes re-PUT, multipart re-init, duplicate complete"
+printf 'idempotent-body-A' > "$WORK/idem-a"
+printf 'idempotent-body-B' > "$WORK/idem-b"  # same length, different bytes
+IDEM_META="rgwx-source-key=s3e2e-idem-single,rgwx-source-mtime=1"
+E1=$($AWS s3api put-object --bucket vtl --key s3e2e-idem-single --body "$WORK/idem-a" --metadata "$IDEM_META" --query ETag --output text)
+E2=$($AWS s3api put-object --bucket vtl --key s3e2e-idem-single --body "$WORK/idem-a" --metadata "$IDEM_META" --query ETag --output text) \
+  || fail "identical cloud-tier re-PUT should succeed"
+[ "$E1" = "$E2" ] || fail "identical cloud-tier re-PUT should return the existing ETag"
+if $AWS s3api put-object --bucket vtl --key s3e2e-idem-single --body "$WORK/idem-b" --metadata "$IDEM_META" >/dev/null 2>&1; then
+  fail "different-bytes cloud-tier re-PUT must stay 409"
+fi
+if $AWS s3api put-object --bucket vtl --key s3e2e-idem-single --body "$WORK/idem-a" >/dev/null 2>&1; then
+  fail "normal (non-cloud-tier) re-PUT must keep v0 no-overwrite 409"
+fi
+
+printf 'multipart-idem-body' > "$WORK/mpidem"
+printf 'multipart-idem-bodY' > "$WORK/mpidem2"  # same length, different bytes
+MP_META="rgwx-source-key=s3e2e-idem-mp,rgwx-source-mtime=2"
+UP1=$($AWS s3api create-multipart-upload --bucket vtl --key s3e2e-idem-mp --metadata "$MP_META" --query UploadId --output text)
+P1=$($AWS s3api upload-part --bucket vtl --key s3e2e-idem-mp --upload-id "$UP1" --part-number 1 --body "$WORK/mpidem" --query ETag --output text)
+MP1="Parts=[{ETag=$P1,PartNumber=1}]"
+CE1=$($AWS s3api complete-multipart-upload --bucket vtl --key s3e2e-idem-mp --upload-id "$UP1" --multipart-upload "$MP1" --query ETag --output text | tr -d '"')
+[ -n "$CE1" ] || fail "first multipart complete returned no ETag"
+# Exact duplicate CompleteMultipartUpload after success: idempotent replay.
+CE2=$($AWS s3api complete-multipart-upload --bucket vtl --key s3e2e-idem-mp --upload-id "$UP1" --multipart-upload "$MP1" --query ETag --output text | tr -d '"') \
+  || fail "duplicate complete should succeed"
+[ "$CE2" = "$CE1" ] || fail "duplicate complete should return the completed ETag"
+# Re-initiate over the completed object: same bytes must succeed and
+# leave exactly one live object.
+UP2=$($AWS s3api create-multipart-upload --bucket vtl --key s3e2e-idem-mp --metadata "$MP_META" --query UploadId --output text)
+P2=$($AWS s3api upload-part --bucket vtl --key s3e2e-idem-mp --upload-id "$UP2" --part-number 1 --body "$WORK/mpidem" --query ETag --output text)
+MP2="Parts=[{ETag=$P2,PartNumber=1}]"
+CE3=$($AWS s3api complete-multipart-upload --bucket vtl --key s3e2e-idem-mp --upload-id "$UP2" --multipart-upload "$MP2" --query ETag --output text | tr -d '"') \
+  || fail "identical multipart re-init should succeed"
+[ "$CE3" = "$CE1" ] || fail "identical multipart re-init should return the existing ETag"
+[ "$($PSQL -c "SELECT count(*) FROM objects WHERE key='s3e2e-idem-mp' AND deleted_at IS NULL")" = 1 ] || fail "idempotent multipart re-init left duplicate live objects"
+# Re-initiate with different bytes: must stay 409 and leave the old
+# object untouched.
+UP3=$($AWS s3api create-multipart-upload --bucket vtl --key s3e2e-idem-mp --metadata "$MP_META" --query UploadId --output text)
+P3=$($AWS s3api upload-part --bucket vtl --key s3e2e-idem-mp --upload-id "$UP3" --part-number 1 --body "$WORK/mpidem2" --query ETag --output text)
+MP3="Parts=[{ETag=$P3,PartNumber=1}]"
+if $AWS s3api complete-multipart-upload --bucket vtl --key s3e2e-idem-mp --upload-id "$UP3" --multipart-upload "$MP3" >/dev/null 2>&1; then
+  fail "different-bytes multipart re-init must stay 409"
+fi
+$AWS s3api abort-multipart-upload --bucket vtl --key s3e2e-idem-mp --upload-id "$UP3" >/dev/null 2>&1 || fail "abort of rejected re-upload failed"
+
 say "tar-pipe: s3cmd multipart streaming upload"
 mkdir -p "$WORK/tarsrc"
 echo "tapeberg-tar-pipe-$RANDOM" > "$WORK/tarsrc/hello.txt"
