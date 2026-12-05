@@ -1,4 +1,4 @@
--- Tapeberg catalog schema, generated from db/migrations/ (0001 … 0013_upload_pool.sql — update when they change).
+-- Tapeberg catalog schema, generated from db/migrations/ (0001 … 0014_user_metadata.sql — update when they change).
 --
 -- db/migrations/ remains the canonical history; this file is a
 -- convenience for reading the whole schema, diffing across versions, or
@@ -147,6 +147,7 @@ CREATE TABLE objects (
     ec_m integer,
     etag text,
     pool text,
+    user_metadata jsonb DEFAULT '{}'::jsonb NOT NULL,
     CONSTRAINT objects_storage_class_check CHECK ((storage_class = ANY (ARRAY['STANDARD'::text, 'GLACIER'::text, 'DEEP_ARCHIVE'::text])))
 );
 

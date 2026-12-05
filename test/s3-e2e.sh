@@ -143,7 +143,9 @@ $AWS s3api list-buckets --query "Buckets[].Name" --output text | grep -qw vtl ||
 
 say "put-object (5 MiB)"
 dd if=/dev/urandom of="$WORK/obj" bs=1M count=5 status=none
-ETAG=$($AWS s3api put-object --bucket vtl --key s3e2e-obj --body "$WORK/obj" --query ETag --output text)
+ETAG=$($AWS s3api put-object --bucket vtl --key s3e2e-obj --body "$WORK/obj" \
+  --metadata rgwx-source-mtime=1700000000,rgwx-source-etag=abc123,rgwx-source-key=s3e2e-obj,rgwx-source-version-id=null,rgwx-versioned-epoch=1 \
+  --query ETag --output text)
 [ -n "$ETAG" ] || fail "put-object returned no ETag"
 echo "put ETag: $ETAG"
 sha=$(md5sum "$WORK/obj" | cut -d' ' -f1)
@@ -162,14 +164,24 @@ ap=$($PSQL -c "SELECT r.pool FROM archive_requests r JOIN objects o ON o.id=r.ob
 say "head-object after archive (GLACIER)"
 $AWS s3api head-object --bucket vtl --key s3e2e-obj > "$WORK/head2.json"
 grep -q '"StorageClass": "GLACIER"' "$WORK/head2.json" || fail "archived object should report GLACIER"
-# Single-part GLACIER HEAD must carry the archived size. Go's net/http
-# does not add Content-Length to a body-less HEAD, so the server sets it
-# explicitly; RGW reads it during cloud-tier restore/size accounting.
-python3 - "$WORK/head2.json" <<'PY' || fail "single-part GLACIER HEAD must include Content-Length"
+# Single-part GLACIER HEAD must carry the archived size and user
+# metadata. Go's net/http does not add Content-Length to a body-less
+# HEAD, so the server sets it explicitly; RGW reads it during
+# cloud-tier restore/size accounting.
+python3 - "$WORK/head2.json" <<'PY' || fail "single-part GLACIER HEAD must include size and user metadata"
 import json, sys
 h = json.load(open(sys.argv[1]))
-want = 5 * 1024 * 1024
-assert h.get("ContentLength") == want, h
+want_size = 5 * 1024 * 1024
+assert h.get("ContentLength") == want_size, h
+got = {k.lower(): v for k, v in h.get("Metadata", {}).items()}
+want = {
+    "rgwx-source-mtime": "1700000000",
+    "rgwx-source-etag": "abc123",
+    "rgwx-source-key": "s3e2e-obj",
+    "rgwx-source-version-id": "null",
+    "rgwx-versioned-epoch": "1",
+}
+assert got == want, (got, want)
 PY
 
 say "get-object on tape-only object → InvalidObjectState (Glacier contract)"
@@ -217,7 +229,8 @@ $AWS s3api list-objects-v2 --bucket vtl --prefix s3e2e --query "Contents[].Key" 
 
 say "multipart: 240MB via awscli (bigger than any single 100MB tape)"
 dd if=/dev/urandom of="$WORK/big" bs=1M count=240 status=none
-$AWS s3 cp "$WORK/big" s3://vtl/s3e2e-mp-big >/dev/null || fail "multipart upload failed"
+$AWS s3 cp "$WORK/big" s3://vtl/s3e2e-mp-big \
+  --metadata rgwx-source-mtime=1700000001,rgwx-source-key=s3e2e-mp-big >/dev/null || fail "multipart upload failed"
 sz=$($AWS s3api head-object --bucket vtl --key s3e2e-mp-big --query ContentLength --output text)
 [ "$sz" = 251658240 ] || fail "completed multipart size should be 240MiB, got $sz"
 
@@ -225,6 +238,19 @@ say "worker: 30 part archives across multiple tapes"
 "$BIN" worker || fail "worker failed archiving parts"
 sc=$($PSQL -c "SELECT storage_class FROM objects WHERE key='s3e2e-mp-big'")
 [ "$sc" = GLACIER ] || fail "object should be GLACIER after all parts archived, got $sc"
+# Metadata supplied at CreateMultipartUpload must survive completion
+# and be served on the multipart GLACIER HEAD path.
+$AWS s3api head-object --bucket vtl --key s3e2e-mp-big > "$WORK/mp-head.json"
+python3 - "$WORK/mp-head.json" <<'PY' || fail "multipart user metadata did not survive archive"
+import json, sys
+h = json.load(open(sys.argv[1]))
+got = {k.lower(): v for k, v in h.get("Metadata", {}).items()}
+want = {
+    "rgwx-source-mtime": "1700000001",
+    "rgwx-source-key": "s3e2e-mp-big",
+}
+assert got == want, (got, want)
+PY
 ntapes=$($PSQL -c "SELECT count(DISTINCT t.barcode) FROM tape_files tf JOIN tapes t ON t.id=tf.tape_id JOIN objects o ON o.id=tf.object_id WHERE o.key='s3e2e-mp-big'")
 [ "$ntapes" -ge 2 ] || fail "240MB should span multiple tapes, found $ntapes"
 

@@ -665,7 +665,8 @@ func (s *s3srv) putObject(w http.ResponseWriter, r *http.Request, bucket, key st
 	if err != nil {
 		return notFoundOr(err, "NoSuchBucket", "bucket does not exist")
 	}
-	obj, err := ingestStream(s.db, s.cfg, bucket, key, requestBody(r), pool, u.ID)
+	obj, err := ingestStreamWithMetadata(s.db, s.cfg, bucket, key, requestBody(r), pool, u.ID,
+		userMetadataFromHeader(r.Header))
 	if err != nil {
 		if errors.Is(err, ErrBufferFull) {
 			// 507 on the headers, before the body drains (issue #66):
@@ -691,6 +692,16 @@ func setObjectHeaders(w http.ResponseWriter, obj *Object, st string, exp time.Ti
 	if obj.StorageClass == "GLACIER" || obj.StorageClass == "DEEP_ARCHIVE" {
 		w.Header().Set("x-amz-storage-class", obj.StorageClass)
 	}
+	// User metadata is stored with lower-case keys (issue #91); emit it
+	// in a stable order so HEAD/GET round-trips are deterministic.
+	metaKeys := make([]string, 0, len(obj.Metadata))
+	for k := range obj.Metadata {
+		metaKeys = append(metaKeys, k)
+	}
+	sort.Strings(metaKeys)
+	for _, k := range metaKeys {
+		w.Header().Set("x-amz-meta-"+k, obj.Metadata[k])
+	}
 	if found {
 		switch st {
 		case "restored":
@@ -700,6 +711,29 @@ func setObjectHeaders(w http.ResponseWriter, obj *Object, st string, exp time.Ti
 			w.Header().Set("x-amz-restore", `ongoing-request="true"`)
 		}
 	}
+}
+
+// userMetadataFromHeader extracts S3 user metadata (x-amz-meta-*) from
+// a request. Keys are lower-cased so the same metadata compares equal
+// regardless of HTTP canonicalization; repeated headers are joined with
+// commas, matching HTTP/S3 semantics.
+func userMetadataFromHeader(h http.Header) map[string]string {
+	var md map[string]string
+	for k, vals := range h {
+		lk := strings.ToLower(k)
+		if !strings.HasPrefix(lk, "x-amz-meta-") {
+			continue
+		}
+		name := strings.TrimPrefix(lk, "x-amz-meta-")
+		if name == "" {
+			continue
+		}
+		if md == nil {
+			md = make(map[string]string)
+		}
+		md[name] = strings.Join(vals, ",")
+	}
+	return md
 }
 
 func (s *s3srv) getObject(w http.ResponseWriter, r *http.Request, bucket, key string) error {
@@ -1007,7 +1041,8 @@ func (s *s3srv) initiateMultipart(w http.ResponseWriter, r *http.Request, bucket
 	// The pre-check above narrows the race window to microseconds; if a
 	// concurrent initiate still wins the INSERT, map the unique
 	// violation to the same clean 409 instead of leaking `pq:` text.
-	if err := createUpload(s.db, bucket, key, uploadID, s.user(r).ID, pool); err != nil {
+	if err := createUpload(s.db, bucket, key, uploadID, s.user(r).ID, pool,
+		userMetadataFromHeader(r.Header)); err != nil {
 		if isUniqueViolation(err) {
 			return errS3("OperationAborted", "another upload of this key is already in progress — the previous attempt was abandoned; delete the key to clear it, or wait for the TTL sweep (v0 has no overwrite)", http.StatusConflict)
 		}
