@@ -162,6 +162,15 @@ ap=$($PSQL -c "SELECT r.pool FROM archive_requests r JOIN objects o ON o.id=r.ob
 say "head-object after archive (GLACIER)"
 $AWS s3api head-object --bucket vtl --key s3e2e-obj > "$WORK/head2.json"
 grep -q '"StorageClass": "GLACIER"' "$WORK/head2.json" || fail "archived object should report GLACIER"
+# Single-part GLACIER HEAD must carry the archived size. Go's net/http
+# does not add Content-Length to a body-less HEAD, so the server sets it
+# explicitly; RGW reads it during cloud-tier restore/size accounting.
+python3 - "$WORK/head2.json" <<'PY' || fail "single-part GLACIER HEAD must include Content-Length"
+import json, sys
+h = json.load(open(sys.argv[1]))
+want = 5 * 1024 * 1024
+assert h.get("ContentLength") == want, h
+PY
 
 say "get-object on tape-only object → InvalidObjectState (Glacier contract)"
 if $AWS s3api get-object --bucket vtl --key s3e2e-obj "$WORK/out-early" 2>"$WORK/geterr"; then
