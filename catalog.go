@@ -4,6 +4,7 @@ package main
 
 import (
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"strings"
@@ -37,7 +38,35 @@ type Object struct {
 	DiskPath     string // "" when tape-only
 	OwnerID      int64  // 0 = system (CLI ingests, legacy rows)
 	CreatedAt    time.Time
-	UploadID     string // non-empty = live multipart placeholder (issue #63 limbo)
+	UploadID     string            // non-empty = live multipart placeholder (issue #63 limbo)
+	Metadata     map[string]string // S3 x-amz-meta-* user metadata (issue #91)
+}
+
+// encodeUserMetadata renders the map for the jsonb column. Empty maps
+// store as '{}' so the column stays NOT NULL and callers can scan it
+// unconditionally.
+func encodeUserMetadata(m map[string]string) string {
+	if len(m) == 0 {
+		return "{}"
+	}
+	b, err := json.Marshal(m)
+	if err != nil {
+		return "{}"
+	}
+	return string(b)
+}
+
+// decodeUserMetadata parses the jsonb column. Unknown/corrupt values
+// degrade to no metadata rather than failing an object read.
+func decodeUserMetadata(raw []byte) map[string]string {
+	if len(raw) == 0 {
+		return nil
+	}
+	var m map[string]string
+	if err := json.Unmarshal(raw, &m); err != nil {
+		return nil
+	}
+	return m
 }
 
 // etagOf is what object-serving code presents as the S3 ETag: the
@@ -315,11 +344,13 @@ func getAnyObjectIn(db *sql.DB, bucket, key string) (*Object, error) {
 	o := &Object{Key: key}
 	var sha, path, upid sql.NullString
 	var owner sql.NullInt64
+	var meta []byte
 	err = db.QueryRow(`
-		SELECT id, size_bytes, sha256, COALESCE(etag,''), storage_class, disk_path, created_at, owner_id, upload_id
+		SELECT id, size_bytes, sha256, COALESCE(etag,''), storage_class, disk_path, created_at, owner_id, upload_id,
+		       COALESCE(user_metadata, '{}'::jsonb)
 		FROM objects WHERE bucket_id = $1 AND key = $2
 		  AND deleted_at IS NULL`, bid, key).
-		Scan(&o.ID, &o.Size, &sha, &o.Etag, &o.StorageClass, &path, &o.CreatedAt, &owner, &upid)
+		Scan(&o.ID, &o.Size, &sha, &o.Etag, &o.StorageClass, &path, &o.CreatedAt, &owner, &upid, &meta)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, fmt.Errorf("object %q: %w", key, ErrNotFound)
 	}
@@ -332,6 +363,7 @@ func getAnyObjectIn(db *sql.DB, bucket, key string) (*Object, error) {
 		o.OwnerID = owner.Int64
 	}
 	o.UploadID = upid.String
+	o.Metadata = decodeUserMetadata(meta)
 	return o, nil
 }
 
@@ -343,11 +375,13 @@ func getObjectIn(db *sql.DB, bucket, key string) (*Object, error) {
 	o := &Object{Key: key}
 	var sha, path sql.NullString
 	var owner sql.NullInt64
+	var meta []byte
 	err = db.QueryRow(`
-		SELECT id, size_bytes, sha256, COALESCE(etag,''), storage_class, disk_path, created_at, owner_id
+		SELECT id, size_bytes, sha256, COALESCE(etag,''), storage_class, disk_path, created_at, owner_id,
+		       COALESCE(user_metadata, '{}'::jsonb)
 		FROM objects WHERE bucket_id = $1 AND key = $2 AND upload_id IS NULL
 		  AND deleted_at IS NULL`, bid, key).
-		Scan(&o.ID, &o.Size, &sha, &o.Etag, &o.StorageClass, &path, &o.CreatedAt, &owner)
+		Scan(&o.ID, &o.Size, &sha, &o.Etag, &o.StorageClass, &path, &o.CreatedAt, &owner, &meta)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, fmt.Errorf("object %q: %w", key, ErrNotFound)
 	}
@@ -355,6 +389,7 @@ func getObjectIn(db *sql.DB, bucket, key string) (*Object, error) {
 		return nil, err
 	}
 	o.SHA256, o.DiskPath, o.OwnerID = sha.String, path.String, owner.Int64
+	o.Metadata = decodeUserMetadata(meta)
 	return o, nil
 }
 
@@ -379,16 +414,16 @@ func activeRetrieve(db *sql.DB, objectID int64) (state string, expires time.Time
 }
 
 // insertObject records an already-staged disk copy as a STANDARD object.
-func insertObject(db dbi, bucket, key string, size int64, sha256hex, etag, diskPath string, owner int64) (*Object, error) {
+func insertObject(db dbi, bucket, key string, size int64, sha256hex, etag, diskPath string, owner int64, meta map[string]string) (*Object, error) {
 	bid, err := bucketIDByName(db, bucket)
 	if err != nil {
 		return nil, err
 	}
-	o := &Object{Key: key, Size: size, SHA256: sha256hex, Etag: etag, StorageClass: "STANDARD", DiskPath: diskPath, OwnerID: owner}
+	o := &Object{Key: key, Size: size, SHA256: sha256hex, Etag: etag, StorageClass: "STANDARD", DiskPath: diskPath, OwnerID: owner, Metadata: meta}
 	err = db.QueryRow(`
-		INSERT INTO objects (bucket_id, key, size_bytes, sha256, etag, storage_class, disk_path, owner_id)
-		VALUES ($1, $2, $3, $4, NULLIF($5,''), 'STANDARD', $6, NULLIF($7, 0)) RETURNING id`,
-		bid, key, size, sha256hex, etag, diskPath, owner).Scan(&o.ID)
+		INSERT INTO objects (bucket_id, key, size_bytes, sha256, etag, storage_class, disk_path, owner_id, user_metadata)
+		VALUES ($1, $2, $3, $4, NULLIF($5,''), 'STANDARD', $6, NULLIF($7, 0), $8::jsonb) RETURNING id`,
+		bid, key, size, sha256hex, etag, diskPath, owner, encodeUserMetadata(meta)).Scan(&o.ID)
 	if isUniqueViolation(err) {
 		return nil, fmt.Errorf("object %q already exists (v0 has no overwrite)", key)
 	}
@@ -952,13 +987,14 @@ type PartRow struct {
 // instead of re-resolving the bucket per part, so re-binding the
 // bucket mid-upload cannot split one object's tape files across two
 // pools (which made every restore of it fail on errSpansPools).
-func createUpload(db dbi, bucket, key, uploadID string, owner int64, pool string) error {
+func createUpload(db dbi, bucket, key, uploadID string, owner int64, pool string, meta map[string]string) error {
 	bid, err := bucketIDByName(db, bucket)
 	if err != nil {
 		return err
 	}
-	_, err = db.Exec(`INSERT INTO objects (bucket_id, key, size_bytes, storage_class, upload_id, owner_id, pool)
-		VALUES ($1, $2, 0, 'STANDARD', $3, NULLIF($4, 0), $5)`, bid, key, uploadID, owner, pool)
+	_, err = db.Exec(`INSERT INTO objects (bucket_id, key, size_bytes, storage_class, upload_id, owner_id, pool, user_metadata)
+		VALUES ($1, $2, 0, 'STANDARD', $3, NULLIF($4, 0), $5, $6::jsonb)`,
+		bid, key, uploadID, owner, pool, encodeUserMetadata(meta))
 	return err
 }
 
@@ -1150,6 +1186,7 @@ func multipartTapeFiles(db *sql.DB, objectID int64) ([]PartTapeFile, error) {
 	}
 	return out, rows.Err()
 }
+
 type RetrieveReq struct {
 	ID       int64
 	ObjectID int64

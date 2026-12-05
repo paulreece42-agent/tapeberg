@@ -226,6 +226,12 @@ func cmdIngest(cfg Config, bucket string, explicit bool, src, key string) error 
 // queues it for tape. Shared by the CLI and the S3 PutObject path.
 // owner 0 = system (CLI); S3 passes the uploading user.
 func ingestStream(db *sql.DB, cfg Config, bucket, key string, r io.Reader, pool string, owner int64) (*Object, error) {
+	return ingestStreamWithMetadata(db, cfg, bucket, key, r, pool, owner, nil)
+}
+
+// ingestStreamWithMetadata is ingestStream plus the S3 x-amz-meta-*
+// headers captured at PUT/CreateMultipartUpload time (issue #91).
+func ingestStreamWithMetadata(db *sql.DB, cfg Config, bucket, key string, r io.Reader, pool string, owner int64, meta map[string]string) (*Object, error) {
 	if err := os.MkdirAll(cfg.BufferDir, 0o755); err != nil {
 		return nil, err
 	}
@@ -271,7 +277,7 @@ func ingestStream(db *sql.DB, cfg Config, bucket, key string, r io.Reader, pool 
 		// client retry 409, and nothing ever reaching tape.
 		if err := withTx(db, func(tx *sql.Tx) error {
 			o, err := insertObject(tx, bucket, key, size, hex.EncodeToString(h.Sum(nil)),
-				hex.EncodeToString(mh.Sum(nil)), dst, owner)
+				hex.EncodeToString(mh.Sum(nil)), dst, owner, meta)
 			if err != nil {
 				return err
 			}
