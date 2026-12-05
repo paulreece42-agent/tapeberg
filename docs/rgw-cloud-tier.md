@@ -2,9 +2,9 @@
 
 **Status: PoC validated for lifecycle transition and RGW-driven restore**
 on a Ceph development build (`023110b`, `vampire`) against tapeberg
-`e49eb1a`. It is not a supported production configuration until the
-gaps below are fixed or have documented workarounds; #95 tracks the
-remaining retry/restart tests.
+`e49eb1a`. The #91-#94 fixes are merged; #95 tracks the remaining
+retry/restart tests and the final compatibility matrix. It is not a
+supported production configuration until #95 completes.
 
 ## What this integration does
 
@@ -98,10 +98,10 @@ Then add a lifecycle rule whose final transition uses `TAPE`:
 | `RestoreAlreadyInProgress` error body | RGW treats it as success |
 | `x-amz-restore` polling on HEAD | Validated |
 | GLACIER GET returning 403 `InvalidObjectState` | Matches the glacier-tier model |
-| User metadata (`x-amz-meta-*`) | Confirmed missing (#91) |
-| Duplicate/retried PUT | Confirmed 409 `OperationAborted` (#92) |
-| Single-part GLACIER HEAD `Content-Length` | Confirmed missing (#93) |
-| Durability at PUT acknowledgment | Confirmed: 200/STANDARD until a worker pass (#94) |
+| User metadata (`x-amz-meta-*`) | Fixed: persisted on PUT/multipart and returned on HEAD/GET (#91) |
+| Duplicate/retried PUT | Fixed for RGW-marked cloud-tier requests; normal buckets keep 409 (#92) |
+| Single-part GLACIER HEAD `Content-Length` | Fixed: set on every GLACIER HEAD path (#93) |
+| Durability at PUT acknowledgment | Handoff defined: PUT stays buffered; gate source deletion on `tapeberg verify` (#94) |
 
 ## PoC results
 
@@ -119,47 +119,66 @@ catalog/buffer/VTL pool. No production data.
   sha256. The ETag changed from the source MD5 to tapeberg's
   multipart ETag (`...-2`), a fidelity consequence of the metadata gap
   (#91).
-- **Gaps reproduced:** user metadata is absent on tapeberg HEAD; a
-  same-key same-bytes re-PUT returns 409; a single-part GLACIER HEAD
-  omits `Content-Length` while the multipart path includes it; and a
-  fresh PUT is STANDARD until the worker archives it.
-- **Not yet tested:** forced lost-response retry, RGW restart during an
-  in-progress restore, and lifecycle source-deletion gating.
+- **Gaps:** the original PoC reproduced #91-#94. The metadata,
+  idempotent PUT, and HEAD fixes are merged; #94 adds the
+  `tapeberg verify` durability gate. Forced lost-response retry, RGW
+  restart during an in-progress restore, and lifecycle source-deletion
+  gating remain for #95.
 
-## Known gaps
+## Known gaps and fixes
 
-### 1. User metadata is not persisted (#91)
+### 1. User metadata (#91 — fixed)
 
 RGW writes `x-amz-meta-rgwx-source-mtime`, `-source-etag`,
 `-source-key`, `-source-version-id`, and `-versioned-epoch` on
 transitioned objects. Its `is_already_tiered` check HEADs the remote
-object and compares the source-mtime marker. Tapeberg currently drops
-all `x-amz-meta-*` headers, so the target always looks untiered and
-retries can re-PUT the same key. Source ETag/mtime/key markers are also
-lost.
+object and compares the source-mtime marker. Tapeberg now persists
+these headers on PUT and CreateMultipartUpload and returns them on
+HEAD/GET, so the source markers survive the transition.
 
-### 2. No-overwrite PUT breaks retry idempotency (#92)
+### 2. No-overwrite PUT breaks retry idempotency (#92 — fixed for cloud tier)
 
 A PUT to an existing key returns `409 OperationAborted`. RGW assumes
 normal S3 PUT idempotency and only retries 500/503 as transient. A lost
 response after a successful PUT, or two zones transitioning the same
-object, can fail the lifecycle action. Any fix should be scoped to
-cloud-tier use so normal bucket no-overwrite semantics are preserved.
+object, used to fail the lifecycle action. RGW-marked cloud-tier
+requests now stage and compare size + sha256: identical bytes return
+the existing ETag, different bytes keep the 409. Normal, unmarked
+client PUTs keep v0 no-overwrite behavior.
 
-### 3. Single-part GLACIER HEAD omits Content-Length (#93)
+### 3. Single-part GLACIER HEAD omits Content-Length (#93 — fixed)
 
-The multipart GLACIER HEAD path sets `Content-Length` explicitly; the
-single-part path does not, and Go's `net/http` does not add it for a
+The multipart GLACIER HEAD path already set `Content-Length`; the
+single-part path did not, and Go's `net/http` does not add it for a
 body-less HEAD. RGW reads `CONTENT_LENGTH` for size accounting in some
-paths. The final GET may mask this, but HEAD should be correct.
+paths. HEAD now sets it on every GLACIER path.
 
-### 4. PUT acknowledgment is not tape durability (#94)
+### 4. PUT acknowledgment is not tape durability (#94 — handoff defined)
 
 Tapeberg returns 200 after buffering. RGW may delete its source after
 that acknowledgment, while the worker archives asynchronously. A
 buffer-disk loss or worker outage in that window can lose the only
-copy. Do not let lifecycle delete source data until the object is
-verified GLACIER; a verification command/report is tracked in #94.
+copy. The S3 PUT deliberately stays non-blocking; the handoff is an
+operator gate instead:
+
+```sh
+tapeberg verify <bucket> [prefix] [--json] [--all]
+```
+
+- Exit status is 0 only when every matching object has a complete tape
+  placement, and nonzero while any is pending, incomplete, or still
+  uploading. A script can gate RGW lifecycle source deletion on it.
+- `safe` means a single-part object has a `tape_files` placement and a
+  multipart object has one for every part. Restored objects remain
+  safe: restore adds a temporary disk copy, it does not remove tape.
+- `pending` is the normal just-PUT state; `incomplete` means some
+  placement exists (or the class is GLACIER) but coverage is missing;
+  `uploading` means the multipart upload has not completed.
+- `--json` emits the full report (`durable`, counts, and per-object
+  `state`, `storage_class`, `parts_required`, `parts_placed`). The
+  human form prints unsafe objects; `--all` includes safe ones.
+- A prefix with no matching objects is reported as 0 objects. Treat
+  that as an operator error if you expected data there.
 
 ## PoC plan
 
@@ -184,6 +203,9 @@ tapeberg catalog/buffer. No production data (#95).
 
 - Lifecycle runs once a day by default (`rgw_lifecycle_work_time`);
   "transition" is not immediate.
+- `tapeberg verify <bucket> [prefix]` is the handoff gate. Do not let
+  lifecycle delete source data until it exits 0; a PUT 200 only means
+  the object reached the buffer.
 - Restores are asynchronous and can take minutes or longer on tape.
   Prefer explicit `RestoreObject` over read-through for tape-backed
   objects; `rgw_read_through_timeout_ms` defaults to 10 seconds.
