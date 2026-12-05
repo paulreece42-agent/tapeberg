@@ -48,7 +48,8 @@ usage:
   tapeberg user <subcommand>         manage S3 users (add/rm/ls/info/suspend/unsuspend; --full-name, --email, --admin)
   tapeberg key <subcommand>         manage S3 keys (add --uid, rm --access-key; users may hold several)
   tapeberg status                    catalog + queue summary
-  tapeberg worker                    drain archive/restore queues once (run from cron)
+  tapeberg verify <bucket> [prefix] [--json] [--all]   report whether objects are durable on tape (exit 1 if any are not)
+  tapeberg worker                   drain archive/restore queues once (run from cron)
   tapeberg s3 [listen-addr]          serve the S3/Glacier wire protocol (default :7333)
   tapeberg doctor [--notify-test]    readiness check (catalog, drive, changer, notifier)
   tapeberg ack <what>                acknowledge a manual-changer prompt
@@ -161,6 +162,9 @@ func run(args []string) error {
 
 	case "status":
 		return cmdStatus(cfg)
+
+	case "verify":
+		return cmdVerify(cfg, rest)
 
 	case "worker":
 		return RunWorker(cfg)
