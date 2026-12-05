@@ -232,6 +232,31 @@ func ingestStream(db *sql.DB, cfg Config, bucket, key string, r io.Reader, pool 
 // ingestStreamWithMetadata is ingestStream plus the S3 x-amz-meta-*
 // headers captured at PUT/CreateMultipartUpload time (issue #91).
 func ingestStreamWithMetadata(db *sql.DB, cfg Config, bucket, key string, r io.Reader, pool string, owner int64, meta map[string]string) (*Object, error) {
+	st, err := stageStream(cfg, r)
+	if err != nil {
+		return nil, err
+	}
+	obj, err := recordStagedObject(db, bucket, key, pool, owner, meta, st)
+	if err != nil {
+		os.Remove(st.path)
+		return nil, err
+	}
+	return obj, nil
+}
+
+// stagedObject is a fully buffered upload: the bytes are on disk and
+// hashed, but no catalog row exists yet. Cloud-tier idempotent PUTs use
+// it to compare against an existing object before deciding whether to
+// keep the bytes (issue #92).
+type stagedObject struct {
+	path   string
+	size   int64
+	sha256 string
+	md5    string
+}
+
+// stageStream buffers r under a tapeberg-chosen name and hashes it.
+func stageStream(cfg Config, r io.Reader) (*stagedObject, error) {
 	if err := os.MkdirAll(cfg.BufferDir, 0o755); err != nil {
 		return nil, err
 	}
@@ -268,28 +293,26 @@ func ingestStreamWithMetadata(db *sql.DB, cfg Config, bucket, key string, r io.R
 		os.Remove(dst)
 		return nil, err
 	}
-	obj, err := func() (*Object, error) {
-		var obj *Object
-		// Object row + its archive request in ONE transaction (issue
-		// #36): the old two autocommit statements could crash between
-		// them, stranding a live STANDARD object on the buffer with no
-		// queue entry — the key taken (its own insert committed), a
-		// client retry 409, and nothing ever reaching tape.
-		if err := withTx(db, func(tx *sql.Tx) error {
-			o, err := insertObject(tx, bucket, key, size, hex.EncodeToString(h.Sum(nil)),
-				hex.EncodeToString(mh.Sum(nil)), dst, owner, meta)
-			if err != nil {
-				return err
-			}
-			obj = o
-			return createArchiveRequest(tx, o.ID, pool, 1)
-		}); err != nil {
-			return nil, err
+	return &stagedObject{
+		path:   dst,
+		size:   size,
+		sha256: hex.EncodeToString(h.Sum(nil)),
+		md5:    hex.EncodeToString(mh.Sum(nil)),
+	}, nil
+}
+
+// recordStagedObject inserts the object row and its archive request in
+// one transaction (issue #36).
+func recordStagedObject(db *sql.DB, bucket, key, pool string, owner int64, meta map[string]string, st *stagedObject) (*Object, error) {
+	var obj *Object
+	if err := withTx(db, func(tx *sql.Tx) error {
+		o, err := insertObject(tx, bucket, key, st.size, st.sha256, st.md5, st.path, owner, meta)
+		if err != nil {
+			return err
 		}
-		return obj, nil
-	}()
-	if err != nil {
-		os.Remove(dst)
+		obj = o
+		return createArchiveRequest(tx, o.ID, pool, 1)
+	}); err != nil {
 		return nil, err
 	}
 	return obj, nil
