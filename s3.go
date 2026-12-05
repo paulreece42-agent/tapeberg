@@ -728,6 +728,10 @@ func (s *s3srv) getObject(w http.ResponseWriter, r *http.Request, bucket, key st
 					return err
 				}
 				setObjectHeaders(w, obj, st, exp, found)
+				// net/http does not add Content-Length to a body-less HEAD;
+				// RGW reads this for restore/size accounting. The multipart
+				// GLACIER HEAD path below sets it the same way.
+				w.Header().Set("Content-Length", strconv.FormatInt(obj.Size, 10))
 				w.WriteHeader(http.StatusOK)
 				return nil
 			}
