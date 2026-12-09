@@ -84,19 +84,35 @@ func printStatus(db *sql.DB) error {
 // deleted objects still occupy on media. Free counts active,
 // non-cleaning tapes only: full/retired tapes never receive writes,
 // so their remaining capacity is not headroom (issue #117).
+//
+// The per-tape aggregates are computed in an inner query grouped by
+// tape and only then summed per pool: joining tape_files into a
+// pool-level sum would fan each tape's written/capacity bytes out by
+// its placement count, reporting thousands of tapes and petabytes
+// that do not exist.
 func printPoolCapacity(db *sql.DB) error {
 	rows, err := db.Query(`
 		SELECT p.name,
-		       count(t.id),
-		       COALESCE(sum(t.written_bytes), 0),
-		       COALESCE(sum(t.capacity_bytes), 0),
-		       COALESCE(sum(tf.size_bytes) FILTER (WHERE o.deleted_at IS NULL), 0),
-		       COALESCE(sum(t.capacity_bytes - t.written_bytes)
-		         FILTER (WHERE t.state = 'active' AND NOT t.is_cleaning), 0)
-		FROM tape_pools p
-		JOIN tapes t ON t.pool_id = p.id AND NOT t.is_cleaning
-		LEFT JOIN tape_files tf ON tf.tape_id = t.id
-		LEFT JOIN objects o ON o.id = tf.object_id
+		       count(s.id),
+		       COALESCE(sum(s.written), 0),
+		       COALESCE(sum(s.cap), 0),
+		       COALESCE(sum(s.live), 0),
+		       COALESCE(sum(s.free), 0)
+		FROM (
+			SELECT t.id, t.pool_id,
+			       NOT t.is_cleaning AS data_tape,
+			       t.written_bytes AS written,
+			       t.capacity_bytes AS cap,
+			       COALESCE(sum(tf.size_bytes) FILTER (WHERE o.deleted_at IS NULL), 0) AS live,
+			       CASE WHEN t.state = 'active' AND NOT t.is_cleaning
+			            THEN t.capacity_bytes - t.written_bytes ELSE 0 END AS free
+			FROM tapes t
+			LEFT JOIN tape_files tf ON tf.tape_id = t.id
+			LEFT JOIN objects o ON o.id = tf.object_id
+			GROUP BY t.id
+		) s
+		JOIN tape_pools p ON p.id = s.pool_id
+		WHERE s.data_tape
 		GROUP BY p.name ORDER BY p.name`)
 	if err != nil {
 		return err
