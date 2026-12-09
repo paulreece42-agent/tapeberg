@@ -292,6 +292,23 @@ grep -E '^pools:$' "$WORK/status-out" >/dev/null \
   || fail "status should have a pools section (issue #117): $(cat "$WORK/status-out")"
 grep -E '^  vtl +[0-9]+ tape\(s\) +[0-9.]+ [kMGT]?B written / [0-9.]+ [kMGT]?B capacity +[0-9.]+ [kMGT]?B live +[0-9.]+ [kMGT]?B dead( \([0-9]+%\))? +[0-9.]+ [kMGT]?B free$' "$WORK/status-out" >/dev/null \
   || fail "pools section should show per-pool written/capacity/live/dead/free (issue #117): $(sed -n '/^pools:/,+3p' "$WORK/status-out")"
+# The aggregates must agree with the per-tape sums (a join fan-out would
+# multiply written/capacity by each tape's placement count — tapes and
+# petabytes that do not exist).
+PT=$($PSQL -tAc "SELECT count(*) FROM tapes t JOIN tape_pools p ON p.id=t.pool_id WHERE p.name='vtl' AND NOT t.is_cleaning")
+PW=$($PSQL -tAc "SELECT COALESCE(sum(written_bytes),0) FROM tapes t JOIN tape_pools p ON p.id=t.pool_id WHERE p.name='vtl' AND NOT t.is_cleaning")
+EXPHW=$(python3 -c "
+n = $PW
+unit = 1000
+div, exp = unit, 0
+while n >= div * unit:
+    div *= unit; exp += 1
+if div == unit:
+    print(f'{n} B')
+else:
+    print(f'{n/div:.1f} ' + 'kMGTPE'[exp] + 'B')")
+grep -E "^  vtl +$PT tape\\(s\\) +$EXPHW written" "$WORK/status-out" >/dev/null \
+  || fail "pools line must match the per-tape sums exactly (fan-out check): got '$(sed -n '/^pools:/,+2p' "$WORK/status-out" | tail -1)', want $PT tape(s), $EXPHW written"
 # A tape that has written bytes and lost some to deletes reports dead %.
 DEADLINES=$(grep -cE '^  [A-Z0-9]+ +(default|vtl) .* bytes, [0-9]+ files(, [0-9]+% dead)?$' "$WORK/status-out")
 [ "$DEADLINES" -gt 0 ] || fail "tape fill lines malformed (issue #117): $(sed -n '/^tape fill:/,+3p' "$WORK/status-out")"
