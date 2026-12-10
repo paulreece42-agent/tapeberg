@@ -49,6 +49,10 @@ func repackPass(db *sql.DB, cfg Config, ch Changer) error {
 		return err
 	}
 	cache := cfg.repackCache()
+	candIDs := make([]int64, 0, len(cands))
+	for _, c := range cands {
+		candIDs = append(candIDs, c.ID)
+	}
 	for _, src := range cands {
 		files, err := liveTapeFiles(db, src.ID)
 		if err != nil {
@@ -58,14 +62,18 @@ func repackPass(db *sql.DB, cfg Config, ch Changer) error {
 			if err := markTapeRetired(db, src.ID); err != nil {
 				return err
 			}
-			logf(slog.LevelInfo, "worker: repack — %s is 100%% dead (%d bytes); retired", src.Barcode, src.Written)
+			logf(slog.LevelInfo, "worker: repack — %s is %d%% dead (%d of %d bytes), no live files; retired",
+				src.Barcode, deadPct(src), src.Dead, src.Capacity)
 			continue
 		}
 		logf(slog.LevelInfo, "worker: repack — %s is %d%% dead (%d of %d bytes); moving %d live file(s) via %s",
-			src.Barcode, src.Dead*100/src.Written, src.Dead, src.Written, len(files), cache.Describe())
-		if err := repackTape(db, cfg, ch, cache, src, files); err != nil {
-			logf(slog.LevelWarn, "worker: repack — %s: %v (tape left as-is)", src.Barcode, err)
-			continue
+			src.Barcode, deadPct(src), src.Dead, src.Capacity, len(files), cache.Describe())
+		if err := repackTape(db, cfg, ch, cache, src, files, candIDs); err != nil {
+			// Stop this pass: one tape at a time, fully drained before
+			// another is started — the aborted tape is still a
+			// candidate and is retried on the next pass.
+			logf(slog.LevelWarn, "worker: repack — %s: %v (tape left as-is; stopping the repack pass, will retry next pass)", src.Barcode, err)
+			return nil
 		}
 	}
 	return nil
@@ -81,8 +89,10 @@ type stagedRepackFile struct {
 }
 
 // repackTape runs the three phases for one candidate tape. It returns
-// an error after cleanup; the caller leaves the tape as-is.
-func repackTape(db *sql.DB, cfg Config, ch Changer, cache Cache, src RepackTape, files []LiveTapeFile) error {
+// an error after cleanup; the caller leaves the tape as-is and stops
+// the pass. candIDs lists every tape waiting to be repacked (including
+// src) — none of them may receive repacked bytes.
+func repackTape(db *sql.DB, cfg Config, ch Changer, cache Cache, src RepackTape, files []LiveTapeFile, candIDs []int64) error {
 	start := time.Now()
 	var live int64
 	for _, f := range files {
@@ -107,7 +117,7 @@ func repackTape(db *sql.DB, cfg Config, ch Changer, cache Cache, src RepackTape,
 		deleteStaged(cache, staged, src.Barcode)
 		return derr
 	}
-	if werr := writeStagedToTapes(db, cfg, ch, cache, src, staged); werr != nil {
+	if werr := writeStagedToTapes(db, cfg, ch, cache, src, staged, candIDs); werr != nil {
 		deleteStaged(cache, staged, src.Barcode)
 		unloadLogged(ch, "aborted repack write-out")
 		return werr
@@ -158,12 +168,19 @@ func drainTapeToBuffer(cfg Config, cache Cache, src RepackTape, files []LiveTape
 
 // stageOneFile reads tape file f at the current drive position
 // straight into the repack buffer and returns the buffer locator plus
-// the sha both sides agreed on. A buffer write failure closes the pipe
-// with the error so the blocked tape read fails fast instead of
-// deadlocking on a full pipe.
+// the sha both sides agreed on. Whichever side fails first owns the
+// error: a buffer write failure closes the pipe with its cause so the
+// blocked tape read fails fast (instead of deadlocking on a full
+// pipe), and the reported error is the FIRST failure's cause — not the
+// closed-pipe symptom the other side then sees.
 func stageOneFile(cfg Config, cache Cache, src RepackTape, f LiveTapeFile, cur *int64) (string, string, error) {
 	ctx := context.Background()
 	pr, pw := io.Pipe()
+	const (
+		tapeFailedFirst   = 1
+		bufferFailedFirst = 2
+	)
+	var firstFailure atomic.Int32
 	type putResult struct {
 		co  CacheObject
 		err error
@@ -172,6 +189,7 @@ func stageOneFile(cfg Config, cache Cache, src RepackTape, f LiveTapeFile, cur *
 	go func() {
 		co, err := cache.Put(ctx, fmt.Sprintf("repack-%s-%d-", src.Barcode, f.TapeFileID), pr)
 		if err != nil {
+			firstFailure.CompareAndSwap(0, bufferFailedFirst)
 			// unblock (and fail) the tape-side write immediately
 			pw.CloseWithError(fmt.Errorf("buffer write: %w", err))
 		}
@@ -182,11 +200,15 @@ func stageOneFile(cfg Config, cache Cache, src RepackTape, f LiveTapeFile, cur *
 	if rerr == nil {
 		rerr = pw.Close()
 	} else {
+		firstFailure.CompareAndSwap(0, tapeFailedFirst)
 		pw.CloseWithError(rerr)
 	}
 	put := <-res
-	if put.err != nil && rerr == nil {
-		// the buffer failed first; its error is the cause
+	if rerr == nil {
+		rerr = put.err
+	} else if firstFailure.Load() == bufferFailedFirst && put.err != nil {
+		// the tape read only saw the closed pipe; the buffer error is
+		// the actual cause
 		rerr = put.err
 	}
 	if rerr != nil {
@@ -212,13 +234,13 @@ func stageOneFile(cfg Config, cache Cache, src RepackTape, f LiveTapeFile, cur *
 // target tapes and moves their placement rows. Targets load once per
 // target tape: consecutive files that pick the same tape reuse the
 // loaded drive instead of triggering another (manual) load.
-func writeStagedToTapes(db *sql.DB, cfg Config, ch Changer, cache Cache, src RepackTape, staged []stagedRepackFile) error {
+func writeStagedToTapes(db *sql.DB, cfg Config, ch Changer, cache Cache, src RepackTape, staged []stagedRepackFile, candIDs []int64) error {
 	lastLoaded := src.Barcode // the drive holds the source after the drain
 	every := progressEvery(len(staged))
 	written := int64(0)
 	for i, sf := range staged {
 		f := sf.file
-		if err := repackOneStaged(db, cfg, ch, cache, src.ID, src.Barcode, &f, sf, &lastLoaded); err != nil {
+		if err := repackOneStaged(db, cfg, ch, cache, src.ID, src.Barcode, &f, sf, candIDs, &lastLoaded); err != nil {
 			return err
 		}
 		// staged bytes are back on media: free the buffer space now
@@ -237,19 +259,22 @@ func writeStagedToTapes(db *sql.DB, cfg Config, ch Changer, cache Cache, src Rep
 }
 
 // repackOneStaged re-archives one staged file onto another tape and
-// moves its placement row. RAIT shards pick targets through
+// moves its placement row. Targets exclude the source and every other
+// repack candidate — live bytes must not land on a tape that is itself
+// scheduled for a rewrite. RAIT shards pick targets through
 // pickShardTarget so a repacked shard never lands on a sibling shard's
 // tape. The staged bytes are re-hashed on the way to the drive: a
 // buffer object that decayed between phases aborts the repack before
 // the placement row moves.
-func repackOneStaged(db *sql.DB, cfg Config, ch Changer, cache Cache, srcTape int64, srcBarcode string, f *LiveTapeFile, sf stagedRepackFile, lastLoaded *string) error {
+func repackOneStaged(db *sql.DB, cfg Config, ch Changer, cache Cache, srcTape int64, srcBarcode string, f *LiveTapeFile, sf stagedRepackFile, candIDs []int64, lastLoaded *string) error {
+	exclude := append([]int64{srcTape}, candIDs...)
 	for try := 0; try < 8; try++ {
 		var tape *Tape
 		var err error
 		if f.ShardNumber >= 0 {
-			tape, err = pickShardTarget(db, cfg.Pool, f.Size, []int64{srcTape}, f.ObjectID, f.PartNumber)
+			tape, err = pickShardTarget(db, cfg.Pool, f.Size, exclude, f.ObjectID, f.PartNumber)
 		} else {
-			tape, err = pickTapeExcluding(db, cfg.Pool, f.Size, srcTape, cfg.TapeFullFloorPct)
+			tape, err = pickTapeExcludingAny(db, cfg.Pool, f.Size, exclude, cfg.TapeFullFloorPct)
 		}
 		if err != nil {
 			return err
@@ -321,6 +346,17 @@ func deleteStaged(cache Cache, staged []stagedRepackFile, barcode string) {
 	if n := failures.Load(); n > 0 {
 		logf(slog.LevelWarn, "worker: repack — %s: %d staged buffer entries could not be deleted", barcode, n)
 	}
+}
+
+// deadPct is a tape's dead bytes as a percentage of its CAPACITY —
+// dead space relative to what a repack of the whole tape can reclaim,
+// not to the used bytes (two files with one deleted must not read as
+// 50% dead on a 1.5TB tape).
+func deadPct(t RepackTape) int64 {
+	if t.Capacity <= 0 {
+		return 0
+	}
+	return t.Dead * 100 / t.Capacity
 }
 
 // progressEvery picks an INFO progress interval for a phase: about ten

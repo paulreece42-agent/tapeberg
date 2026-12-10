@@ -741,11 +741,13 @@ say "repack: staged tape drain via the repack buffer (issue #126)"
 # the emptied source, and leave the buffer empty. The repacked bytes
 # must still restore byte-identical.
 $PSQL -c "UPDATE tapes SET state='active' WHERE barcode='TB0002L5'" >/dev/null
+# Dead bytes must clear the threshold as a share of CAPACITY (~100MB):
+# 4 tombstones x 300000 bytes = 1.2MB = ~1.1%.
 for i in 1 2 3 4; do
-  $PSQL -c "INSERT INTO objects (bucket_id, key, size_bytes, deleted_at) SELECT id, 'e2e-repack-tombstone-$i', 4096, now() FROM buckets WHERE name='tapeberg'" >/dev/null
-  $PSQL -c "INSERT INTO tape_files (tape_id, object_id, archive_id, physical_file, size_bytes) SELECT $(tapeid TB0001L5), id, 100+$i, 100+$i, 4096 FROM objects WHERE key='e2e-repack-tombstone-$i'" >/dev/null
+  $PSQL -c "INSERT INTO objects (bucket_id, key, size_bytes, deleted_at) SELECT id, 'e2e-repack-tombstone-$i', 300000, now() FROM buckets WHERE name='tapeberg'" >/dev/null
+  $PSQL -c "INSERT INTO tape_files (tape_id, object_id, archive_id, physical_file, size_bytes) SELECT $(tapeid TB0001L5), id, 100+$i, 100+$i, 300000 FROM objects WHERE key='e2e-repack-tombstone-$i'" >/dev/null
 done
-$PSQL -c "UPDATE tapes SET written_bytes = written_bytes + 16384 WHERE barcode='TB0001L5'" >/dev/null
+$PSQL -c "UPDATE tapes SET written_bytes = written_bytes + 1200000 WHERE barcode='TB0001L5'" >/dev/null
 LIVE=$($PSQL -c "SELECT count(*) FROM tape_files tf JOIN objects o ON o.id=tf.object_id WHERE tf.tape_id=$(tapeid TB0001L5) AND o.deleted_at IS NULL")
 [ "$LIVE" = 8 ] || fail "repack: expected 8 live files on TB0001L5, got $LIVE"
 mkdir -p "$WORK/repack-buffer"
@@ -776,5 +778,48 @@ cmp "$WORK/stream-src-1" "$WORK/repack-out-1" || fail "repack: e2e-stream-1 byte
 [ "$($PSQL -c "SELECT count(*) FROM tape_files WHERE tape_id=$(tapeid TB0001L5)")" = 4 ] \
   || fail "repack: dead placements should stay on the retired source until reuse"
 echo "repack: 8 live files drained through the buffer, source retired, buffer clean, bytes identical"
+
+# Candidates must never be repack targets (issue #126 follow-up): make
+# TB0002L5 a candidate with live files (it carries the 8 repacked stream
+# files plus older live objects), and TB0003L5 a candidate that the
+# most-written-fit rule would PREFER over the empty target TB0004L5 —
+# the placements must land on TB0004L5 anyway.
+$PSQL -c "INSERT INTO objects (bucket_id, key, size_bytes, deleted_at) SELECT id, 'e2e-repack-tombstone-5', 3000000, now() FROM buckets WHERE name='tapeberg'" >/dev/null
+$PSQL -c "INSERT INTO tape_files (tape_id, object_id, archive_id, physical_file, size_bytes) SELECT $(tapeid TB0002L5), id, 50, 50, 3000000 FROM objects WHERE key='e2e-repack-tombstone-5'" >/dev/null
+# written_bytes drifted in earlier phases; pin it to placements + the dead bytes
+$PSQL -c "UPDATE tapes t SET written_bytes = (SELECT COALESCE(sum(tf.size_bytes),0) FROM tape_files tf WHERE tf.tape_id=t.id) + 3000000 WHERE barcode='TB0002L5'" >/dev/null
+$PSQL -c "UPDATE tapes SET state='active', written_bytes=3000000 WHERE barcode='TB0003L5'" >/dev/null
+$PSQL -c "INSERT INTO objects (bucket_id, key, size_bytes, deleted_at) SELECT id, 'e2e-repack-tombstone-6', 4096, now() FROM buckets WHERE name='tapeberg'" >/dev/null
+$PSQL -c "INSERT INTO tape_files (tape_id, object_id, archive_id, physical_file, size_bytes) SELECT $(tapeid TB0003L5), id, 60, 60, 4096 FROM objects WHERE key='e2e-repack-tombstone-6'" >/dev/null
+# TB0004L5's media was never blanked (only TB0001-3 are at suite start):
+# stale bytes would hit physical EOM mid-write and mark it full.
+slot=$(mtx -f "$CHANGER_DEV" status | grep 'VolumeTag=TB0004L5' | sed -n 's/.*Storage Element \([0-9]*\):Full.*/\1/p')
+[ -n "$slot" ] || fail "repack: TB0004L5 not found in the changer"
+mtx -f "$CHANGER_DEV" unload >/dev/null 2>&1 || true
+mtx -f "$CHANGER_DEV" load "$slot" >/dev/null
+sleep 1
+timeout 60 mt -f "$DRIVE" rewind || fail "repack: TB0004L5 rewind"
+timeout 120 mt -f "$DRIVE" erase || fail "repack: TB0004L5 erase"
+timeout 60 mt -f "$DRIVE" rewind || fail "repack: TB0004L5 rewind after erase"
+mtx -f "$CHANGER_DEV" unload >/dev/null
+$PSQL -c "UPDATE tapes SET state='active', written_bytes=0 WHERE barcode='TB0004L5'" >/dev/null
+R2=$(TAPEBERG_REPACK_THRESHOLD=1 TAPEBERG_REPACK_BUFFER="$WORK/repack-buffer" "$BIN" worker 2>&1)
+echo "$R2" | grep -E 'worker: repack' | head -4
+echo "$R2" | grep -q 'TB0002L5 retired' || fail "repack: TB0002L5 (candidate with live files) was not repacked: $R2"
+echo "$R2" | grep -q 'TB0003L5 is 2% dead' || fail "repack: TB0003L5 (all-dead candidate) was not retired: $R2"
+[ "$($PSQL -c "SELECT count(*) FROM tape_files tf JOIN objects o ON o.id=tf.object_id WHERE tf.tape_id=$(tapeid TB0004L5) AND o.deleted_at IS NULL")" = 12 ] \
+  || fail "repack: TB0002L5's 12 live files did not land on the non-candidate TB0004L5"
+[ "$($PSQL -c "SELECT count(*) FROM tape_files tf JOIN objects o ON o.id=tf.object_id WHERE tf.tape_id=$(tapeid TB0003L5) AND o.deleted_at IS NULL")" = 0 ] \
+  || fail "repack: a candidate tape (TB0003L5) received repacked bytes"
+[ -z "$(ls -A "$WORK/repack-buffer")" ] || fail "repack: staged buffer entries were not cleaned after the second pass"
+# Still byte-identical after two hops (TB0001L5 -> TB0002L5 -> TB0004L5).
+$PSQL -c "UPDATE objects SET storage_class='GLACIER', disk_path=NULL WHERE key='e2e-stream-2' AND deleted_at IS NULL" >/dev/null
+"$BIN" restore e2e-stream-2 1 --bucket tapeberg >/dev/null || fail "repack: restore of the twice-repacked object failed"
+"$BIN" worker > "$WORK/repack-restore2.log" 2>&1 || fail "repack: restore worker pass 2 failed"
+grep -q 'restoring e2e-stream-2 from tape TB0004L5' "$WORK/repack-restore2.log" \
+  || fail "repack: restore did not read TB0004L5: $(grep restoring "$WORK/repack-restore2.log")"
+"$BIN" get e2e-stream-2 --bucket tapeberg > "$WORK/repack-out-2" || fail "repack: get after second repack failed"
+cmp "$WORK/stream-src-2" "$WORK/repack-out-2" || fail "repack: e2e-stream-2 bytes differ after two repacks"
+echo "repack: candidates excluded as targets (bytes went to TB0004L5, not the preferred TB0003L5); twice-repacked bytes identical"
 
 printf '\nE2E PASS — all basic functions verified\n'

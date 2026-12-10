@@ -68,10 +68,12 @@ func softDeleteObject(db *sql.DB, objectID int64) (removedFiles []string, err er
 }
 
 // repackCandidates lists tapes in the pool whose dead bytes meet the
-// threshold (dead >= pct% of written). CTA-style repack.
+// threshold (dead >= pct% of the tape's CAPACITY — dead bytes relative
+// to what a repack can reclaim, not to the used bytes: two files with
+// one deleted must not read as 50% dead on a 1.5TB tape). CTA-style repack.
 func repackCandidates(db *sql.DB, pool string, pct int) ([]RepackTape, error) {
 	rows, err := db.Query(`
-		SELECT t.id, t.barcode, t.written_bytes,
+		SELECT t.id, t.barcode, t.written_bytes, t.capacity_bytes,
 		       COALESCE(sum(tf.size_bytes) FILTER (
 		         WHERE o.deleted_at IS NULL), 0) AS live
 		FROM tapes t
@@ -79,10 +81,10 @@ func repackCandidates(db *sql.DB, pool string, pct int) ([]RepackTape, error) {
 		LEFT JOIN tape_files tf ON tf.tape_id = t.id
 		LEFT JOIN objects o ON o.id = tf.object_id
 		WHERE p.name = $1 AND t.state IN ('active','full') AND t.written_bytes > 0
-		GROUP BY t.id, t.barcode, t.written_bytes
+		GROUP BY t.id, t.barcode, t.written_bytes, t.capacity_bytes
 		HAVING t.written_bytes - COALESCE(sum(tf.size_bytes) FILTER (
 		          WHERE o.deleted_at IS NULL), 0)
-		       >= ($2::numeric / 100.0) * t.written_bytes
+		       >= ($2::numeric / 100.0) * t.capacity_bytes
 		ORDER BY t.id`, pool, pct)
 	if err != nil {
 		return nil, err
@@ -91,7 +93,7 @@ func repackCandidates(db *sql.DB, pool string, pct int) ([]RepackTape, error) {
 	var out []RepackTape
 	for rows.Next() {
 		var t RepackTape
-		if err := rows.Scan(&t.ID, &t.Barcode, &t.Written, &t.Live); err != nil {
+		if err := rows.Scan(&t.ID, &t.Barcode, &t.Written, &t.Capacity, &t.Live); err != nil {
 			return nil, err
 		}
 		t.Dead = t.Written - t.Live

@@ -202,11 +202,12 @@ type Tape struct {
 // RepackTape is a tape whose dead (deleted-object) share makes it
 // worth rewriting: live files move to other tapes, the source retires.
 type RepackTape struct {
-	ID      int64
-	Barcode string
-	Written int64
-	Live    int64
-	Dead    int64 // Written - Live
+	ID       int64
+	Barcode  string
+	Written  int64
+	Capacity int64
+	Live     int64
+	Dead     int64 // Written - Live
 }
 
 // LiveTapeFile is one file to re-archive during repack.
