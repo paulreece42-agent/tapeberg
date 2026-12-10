@@ -141,14 +141,14 @@ func ecArchive(db *sql.DB, cfg Config, ch Changer, req *ArchiveReq, ec *ECConfig
 				wg.Add(1)
 				go func(j, i int) {
 					defer wg.Done()
-					p, werr := writeTapeFile(drives[j], shards[i].Path)
+					p, werr := writeTapeFile(drives[j], targets[i].Barcode, shards[i].Path)
 					results[j] = result{physical: p, err: werr}
 				}(j, i)
 			}
 			wg.Wait()
 		} else {
 			for j, i := range batch {
-				p, werr := writeTapeFile(cfg.Drive, shards[i].Path)
+				p, werr := writeTapeFile(cfg.Drive, targets[i].Barcode, shards[i].Path)
 				results[j] = result{physical: p, err: werr}
 			}
 		}
@@ -281,7 +281,7 @@ func ecRestorePart(db *sql.DB, cfg Config, ch Changer, objectID, partNumber int6
 		if err := ch.Load(p.Barcode); err != nil {
 			return err
 		}
-		sha, rerr := readTapeFile(cfg.Drive, p.PhysicalFile, tmp)
+		sha, rerr := readTapeFile(cfg.Drive, p.Barcode, p.PhysicalFile, tmp)
 		if rerr != nil {
 			_ = removeScratchLogged(tmp, "EC shard read")
 			unloadLogged(ch, "EC shard read failure")

@@ -100,10 +100,13 @@ func (r *RobotChanger) Load(barcode string) error {
 	if err != nil {
 		return err
 	}
+	start := time.Now()
+	logf(slog.LevelInfo, "changer: loading %s (slot %d)", barcode, slot)
 	if out, err := exec.Command("mtx", "-f", r.Dev, "load", strconv.Itoa(slot)).CombinedOutput(); err != nil {
 		return fmt.Errorf("mtx load %d: %w: %s", slot, err, strings.TrimSpace(string(out)))
 	}
 	time.Sleep(time.Second) // mount settle (rig-verified race)
+	logf(slog.LevelInfo, "changer: %s loaded in %s", barcode, tapeDurs(time.Since(start)))
 	return nil
 }
 
@@ -131,9 +134,12 @@ func (r *RobotChanger) loadedBarcode() (string, error) {
 }
 
 func (r *RobotChanger) Unload() error {
+	start := time.Now()
+	logf(slog.LevelInfo, "changer: unloading tape")
 	if out, err := exec.Command("mtx", "-f", r.Dev, "unload").CombinedOutput(); err != nil {
 		return fmt.Errorf("mtx unload: %w: %s", err, strings.TrimSpace(string(out)))
 	}
+	logf(slog.LevelInfo, "changer: tape unloaded in %s", tapeDurs(time.Since(start)))
 	return nil
 }
 
@@ -182,10 +188,13 @@ func (r *RobotChanger) LoadInto(barcode string, dte int) error {
 	if err != nil {
 		return err
 	}
+	start := time.Now()
+	logf(slog.LevelInfo, "changer: loading %s (slot %d, DTE %d)", barcode, slot, dte)
 	if out, err := exec.Command("mtx", "-f", r.Dev, "load", strconv.Itoa(slot), strconv.Itoa(dte)).CombinedOutput(); err != nil {
 		return fmt.Errorf("mtx load %d dte %d: %w: %s", slot, dte, err, strings.TrimSpace(string(out)))
 	}
 	time.Sleep(time.Second) // mount settle (rig-verified race)
+	logf(slog.LevelInfo, "changer: %s loaded into DTE %d in %s", barcode, dte, tapeDurs(time.Since(start)))
 	return nil
 }
 
@@ -207,9 +216,12 @@ func (r *RobotChanger) UnloadDTE(dte int) error {
 	if m == nil {
 		return fmt.Errorf("cannot find origin slot for DTE %d — unload it by hand", dte)
 	}
+	start := time.Now()
+	logf(slog.LevelInfo, "changer: unloading DTE %d", dte)
 	if out, err := exec.Command("mtx", "-f", r.Dev, "unload", m[1], strconv.Itoa(dte)).CombinedOutput(); err != nil {
 		return fmt.Errorf("mtx unload %s %d: %w: %s", m[1], dte, err, strings.TrimSpace(string(out)))
 	}
+	logf(slog.LevelInfo, "changer: DTE %d unloaded in %s", dte, tapeDurs(time.Since(start)))
 	return nil
 }
 
@@ -282,6 +294,7 @@ func (m *ManualChanger) eject() {
 }
 
 func (m *ManualChanger) Load(barcode string) error {
+	start := time.Now()
 	// Ask the DRIVE, not the catalog: LTO cartridges report their own
 	// barcode via READ ATTRIBUTE (MAM 0x0806), so we know exactly which
 	// tape is loaded. Same tape = no swap, no ping, no prompt.
@@ -313,7 +326,7 @@ Insert tape %s into the drive, then acknowledge:
 		return err
 	}
 	// The drive verifies the human put in the RIGHT tape.
-	return m.confirmLoaded(barcode)
+	return m.confirmLoaded(barcode, start)
 }
 
 // confirmLoaded verifies the requested tape is actually the one in the
@@ -329,7 +342,7 @@ Insert tape %s into the drive, then acknowledge:
 // recovery path (cart reseated, CM comes back) is picked up on the
 // next read. Silence for confirmWindow (default 1h) gives up without
 // writing anything.
-func (m *ManualChanger) confirmLoaded(barcode string) error {
+func (m *ManualChanger) confirmLoaded(barcode string, start time.Time) error {
 	poll, window := m.confirmPoll, m.confirmWindow
 	if poll <= 0 {
 		poll = 30 * time.Second
@@ -340,7 +353,7 @@ func (m *ManualChanger) confirmLoaded(barcode string) error {
 	for {
 		switch after := readBarcode(m.Drive); {
 		case after == barcode:
-			logf(slog.LevelWarn, "MANUAL CHANGER: drive confirms %s loaded", barcode)
+			logf(slog.LevelWarn, "MANUAL CHANGER: drive confirms %s loaded (after %s)", barcode, tapeDurs(time.Since(start)))
 			return nil
 		case after == "":
 			// Loud confirm loop, not trust (issue #57).

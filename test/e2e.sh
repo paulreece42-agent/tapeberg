@@ -675,7 +675,7 @@ done
 PATH="$WORK/bin:$PATH" TAPEBERG_TAPE_FLUSH_FILES=2 TAPEBERG_TAPE_FLUSH_BYTES=32000000000 "$BIN" worker > "$WORK/stream-worker1.log" 2>&1 || fail "streaming: worker pass 1"
 unl1=$(grep -c ' unload$' "$MTX_LOG" || true)
 [ "$unl1" -le 1 ] || fail "streaming: same-tape batch unloaded $unl1 times"
-grep -q 'wrote 6 file(s) in one tape session' "$WORK/stream-worker1.log" \
+grep -q 'write session closed: wrote 6 file(s)' "$WORK/stream-worker1.log" \
   || fail "streaming: six files did not share one tape session"
 grep -q 'archive queue: 6 request(s)' "$WORK/stream-worker1.log" \
   || fail "streaming: archive queue depth was not logged"

@@ -53,7 +53,7 @@ func restoreOne(db *sql.DB, cfg Config, ch Changer, req *RetrieveReq) error {
 	if err := setRetrieveState(db, req.ID, "restoring"); err != nil {
 		return err
 	}
-	dst, sha, rerr := restoreTapeToCache(context.Background(), cfg, "restore-", fmt.Sprintf("restore-%d", req.ObjectID), cfg.Drive, tf.PhysicalFile)
+	dst, sha, rerr := restoreTapeToCache(context.Background(), cfg, "restore-", fmt.Sprintf("restore-%d", req.ObjectID), cfg.Drive, tf.Barcode, tf.PhysicalFile)
 	if rerr != nil {
 		_ = deleteCacheLogged(context.Background(), cfg.restoreCache(), dst, "failed restore")
 		fer := failRetrieve(db, req.ID, rerr.Error(), cfg.Billing)
@@ -203,7 +203,7 @@ func restoreMultipart(db *sql.DB, cfg Config, ch Changer, req *RetrieveReq) erro
 		}
 		dst := filepath.Join(cfg.restoreCache().Workspace(), fmt.Sprintf("part-%d-%05d", req.ObjectID, p.Number))
 		logf(slog.LevelInfo, "worker: restoring %s part %d from tape %s (physical %d)", req.Key, p.Number, p.Barcode, p.PhysicalFile)
-		sha, newCur, rerr := readTapeFileAt(cfg.Drive, p.PhysicalFile, cur, dst)
+		sha, newCur, rerr := readTapeFileAt(cfg.Drive, p.Barcode, p.PhysicalFile, cur, dst)
 		if rerr != nil {
 			_ = removeScratchLogged(dst, "failed part restore")
 			fer := failRetrieve(db, req.ID, fmt.Sprintf("part %d: %v", p.Number, rerr), cfg.Billing)

@@ -195,7 +195,7 @@ func stageOneFile(cfg Config, cache Cache, src RepackTape, f LiveTapeFile, cur *
 		}
 		res <- putResult{co, err}
 	}()
-	sha, newCur, rerr := readTapeFileTo(cfg.Drive, f.PhysicalFile, *cur, pw)
+	sha, newCur, rerr := readTapeFileTo(cfg.Drive, src.Barcode, f.PhysicalFile, *cur, pw)
 	*cur = newCur
 	if rerr == nil {
 		rerr = pw.Close()
@@ -295,7 +295,7 @@ func repackOneStaged(db *sql.DB, cfg Config, ch Changer, cache Cache, srcTape in
 			return err
 		}
 		h := sha256.New()
-		physical, werr := writeTapeFileStream(cfg.Drive, io.TeeReader(rc, h))
+		physical, werr := writeTapeFileStream(cfg.Drive, tape.Barcode, io.TeeReader(rc, h))
 		rc.Close()
 		if werr == ErrTapeFull {
 			if err := markTapeFull(db, tape.ID); err != nil {
