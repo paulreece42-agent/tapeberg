@@ -67,8 +67,10 @@ func printStatus(db *sql.DB) error {
 		if err := rows.Scan(&bc, &pool, &st, &wb, &cb, &files, &live); err != nil {
 			return err
 		}
-		if wb > 0 && live < wb {
-			fmt.Printf("  %-10s %-9s %-7s %8d/%d bytes, %d files, %d%% dead\n", bc, pool, st, wb, cb, files, (wb-live)*100/wb)
+		// Dead % is relative to CAPACITY: the share of the tape's total
+		// space a repack could reclaim, not of the used bytes.
+		if wb > 0 && live < wb && cb > 0 {
+			fmt.Printf("  %-10s %-9s %-7s %8d/%d bytes, %d files, %d%% dead\n", bc, pool, st, wb, cb, files, (wb-live)*100/cb)
 		} else {
 			fmt.Printf("  %-10s %-9s %-7s %8d/%d bytes, %d files\n", bc, pool, st, wb, cb, files)
 		}
@@ -143,8 +145,10 @@ func printPoolCapacity(db *sql.DB) error {
 			dead = 0
 		}
 		var deadPct string
-		if p.written > 0 {
-			deadPct = fmt.Sprintf(" (%d%%)", dead*100/p.written)
+		// Dead % relative to pool CAPACITY, same as the per-tape lines: the
+		// share of total space a repack could reclaim.
+		if p.cap > 0 && dead > 0 {
+			deadPct = fmt.Sprintf(" (%d%%)", dead*100/p.cap)
 		}
 		fmt.Printf("  %-10s %d tape(s)  %s written / %s capacity  %s live  %s dead%s  %s free\n",
 			p.name, p.tapes, humanBytes(p.written), humanBytes(p.cap),

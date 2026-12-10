@@ -743,9 +743,14 @@ say "delete: tombstone semantics (S3 DeleteObject + multipart)"
 "$BIN" worker >/dev/null || fail "worker failed draining leftovers"
 REPACK_TAPE=$($PSQL -c "SELECT t.barcode FROM tapes t JOIN tape_pools p ON p.id=t.pool_id WHERE p.name='vtl' AND t.state='active' AND t.is_cleaning=false AND t.written_bytes=0 ORDER BY t.barcode LIMIT 1")
 [ -n "$REPACK_TAPE" ] || fail "no fresh tape left for the repack fixture"
+# The threshold is a share of CAPACITY (issue #126 follow-up), so give
+# the reserved tape a small catalog capacity: 70MB dead of 120MB clears
+# the 50% threshold without writing 50GB of real bytes.
+$PSQL >/dev/null -c "UPDATE tapes SET capacity_bytes = 125829120 WHERE barcode='$REPACK_TAPE'" \
+  || fail "repack fixture: capacity shrink failed"
 $PSQL >/dev/null -c "UPDATE tapes SET written_bytes = written_bytes + 100000000000 WHERE pool_id=(SELECT id FROM tape_pools WHERE name='vtl') AND barcode <> '$REPACK_TAPE'" \
   || fail "repack fixture: capacity inflation failed"
-dd if=/dev/urandom of="$WORK/del-a" bs=1M count=40 status=none
+dd if=/dev/urandom of="$WORK/del-a" bs=1M count=70 status=none
 dd if=/dev/urandom of="$WORK/del-b" bs=1M count=20 status=none
 dd if=/dev/urandom of="$WORK/del-c" bs=1M count=20 status=none
 $AWS s3api put-object --bucket vtl --key s3e2e-del-a --body "$WORK/del-a" >/dev/null || fail "put del-a failed"

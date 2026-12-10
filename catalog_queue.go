@@ -10,6 +10,8 @@ import (
 	"fmt"
 	"log/slog"
 	"time"
+
+	"github.com/lib/pq"
 )
 
 // ---- archive queue ----
@@ -50,14 +52,22 @@ func pendingArchives(db *sql.DB, pool string) ([]ArchiveReq, error) {
 
 // pickTapeExcluding is pickTape minus one tape (the repack source).
 func pickTapeExcluding(db *sql.DB, pool string, size int64, exclude int64, fullFloorPct int) (*Tape, error) {
+	return pickTapeExcludingAny(db, pool, size, []int64{exclude}, fullFloorPct)
+}
+
+// pickTapeExcludingAny is pickTape minus a set of tapes: the repack
+// write-out excludes the source AND every other tape waiting to be
+// repacked — moving live bytes onto a tape that is itself scheduled
+// for a rewrite just churns them (issue #126 follow-up).
+func pickTapeExcludingAny(db *sql.DB, pool string, size int64, exclude []int64, fullFloorPct int) (*Tape, error) {
 	q := `SELECT t.id, t.barcode, t.capacity_bytes, t.written_bytes
 		FROM tapes t JOIN tape_pools p ON p.id = t.pool_id
 		WHERE p.name = $2 AND t.state = 'active' AND NOT t.is_cleaning
-		  AND t.id != $3 AND t.written_bytes + $1 <= t.capacity_bytes
+		  AND t.id != ALL($3) AND t.written_bytes + $1 <= t.capacity_bytes
 		  AND ($4 <= 0 OR t.capacity_bytes - t.written_bytes >= t.capacity_bytes * $4 / 100)
 		ORDER BY t.written_bytes DESC, t.id ASC LIMIT 1`
 	t := &Tape{}
-	err := db.QueryRow(q, size, pool, exclude, fullFloorPct).
+	err := db.QueryRow(q, size, pool, pq.Array(exclude), fullFloorPct).
 		Scan(&t.ID, &t.Barcode, &t.CapacityBytes, &t.WrittenBytes)
 	if errors.Is(err, sql.ErrNoRows) {
 		// Every tape is full-enough (or nothing fits): fall back to the
@@ -66,8 +76,8 @@ func pickTapeExcluding(db *sql.DB, pool string, size int64, exclude int64, fullF
 		err = db.QueryRow(`SELECT t.id, t.barcode, t.capacity_bytes, t.written_bytes
 			FROM tapes t JOIN tape_pools p ON p.id = t.pool_id
 			WHERE p.name = $2 AND t.state = 'active' AND NOT t.is_cleaning
-			  AND t.id != $3 AND t.written_bytes + $1 <= t.capacity_bytes
-			ORDER BY t.written_bytes ASC, t.id ASC LIMIT 1`, size, pool, exclude).
+			  AND t.id != ALL($3) AND t.written_bytes + $1 <= t.capacity_bytes
+			ORDER BY t.written_bytes ASC, t.id ASC LIMIT 1`, size, pool, pq.Array(exclude)).
 			Scan(&t.ID, &t.Barcode, &t.CapacityBytes, &t.WrittenBytes)
 	}
 	if errors.Is(err, sql.ErrNoRows) {
