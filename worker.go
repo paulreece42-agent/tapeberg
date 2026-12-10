@@ -24,7 +24,7 @@ var errArchiveWaiting = errors.New("archives waiting for media")
 func newChanger(cfg Config) (Changer, error) {
 	switch cfg.ChangerMode {
 	case "manual":
-		return &ManualChanger{AckDir: cfg.AckDir, Drive: cfg.Drive, Notify: NewNotifierFromEnv()}, nil
+		return &ManualChanger{AckDir: cfg.AckDir, Drive: cfg.Drive, Notify: NewNotifierFromEnv(), AckWindow: cfg.AckTimeout}, nil
 	case "robot":
 		return NewRobotChanger(cfg.ChangerDev)
 	}

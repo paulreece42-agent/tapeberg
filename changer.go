@@ -232,10 +232,25 @@ type ManualChanger struct {
 	Drive  string
 	Notify *Notifier // optional: ping a human when their hands are needed
 
-	// confirmPoll / confirmWindow shape the MAM-unavailable confirm
-	// loop in Load (defaults 30s / 1h); tests shorten both.
+	// AckWindow bounds every wait on the operator: the load ack and the
+	// MAM-unavailable confirm loop (default 1h when unset; wired from
+	// TAPEBERG_ACK_TIMEOUT). confirmPoll shapes only the confirm loop's
+	// re-read cadence (default 30s); tests shorten both.
+	AckWindow     time.Duration
 	confirmPoll   time.Duration
 	confirmWindow time.Duration
+}
+
+// ackWindow returns the configured operator-wait bound, defaulting to
+// one hour when unset (tests and direct construction).
+func (m *ManualChanger) ackWindow() time.Duration {
+	if m.AckWindow > 0 {
+		return m.AckWindow
+	}
+	if m.confirmWindow > 0 {
+		return m.confirmWindow
+	}
+	return time.Hour
 }
 
 // notify pings the human on every configured channel (best effort).
@@ -258,7 +273,8 @@ func (m *ManualChanger) writePrompt(text string) error {
 
 func (m *ManualChanger) waitAck(want string) error {
 	ack := m.AckDir + "/" + ackFile
-	deadline := time.Now().Add(time.Hour)
+	window := m.ackWindow()
+	deadline := time.Now().Add(window)
 	for time.Now().Before(deadline) {
 		if b, err := os.ReadFile(ack); err == nil && strings.TrimSpace(string(b)) == want {
 			os.Remove(ack)
@@ -267,7 +283,7 @@ func (m *ManualChanger) waitAck(want string) error {
 		}
 		time.Sleep(2 * time.Second)
 	}
-	return fmt.Errorf("no manual-changer ack for %q within an hour — giving up", want)
+	return fmt.Errorf("no manual-changer ack for %q within %s — giving up", want, tapeDurs(window))
 }
 
 // readBarcode is the drive-MAM reader the changer's load verification
@@ -317,7 +333,9 @@ DRIVE: %s
 
 Insert tape %s into the drive, then acknowledge:
   tapeberg ack %s
-`, barcode, m.Drive, barcode, barcode)); err != nil {
+
+(This prompt gives up in %s.)
+`, barcode, m.Drive, barcode, barcode, tapeDurs(m.ackWindow()))); err != nil {
 		return err
 	}
 	logf(slog.LevelWarn, "MANUAL CHANGER: load %s into %s — waiting for 'tapeberg ack %s'", barcode, m.Drive, barcode)
@@ -340,16 +358,14 @@ Insert tape %s into the drive, then acknowledge:
 // `tapeberg ack <barcode>` as the operator's explicit, repeated
 // confirmation that their hands put in the right tape; an operator
 // recovery path (cart reseated, CM comes back) is picked up on the
-// next read. Silence for confirmWindow (default 1h) gives up without
-// writing anything.
+// next read. Silence for the ack window (TAPEBERG_ACK_TIMEOUT, default
+// 1h) gives up without writing anything.
 func (m *ManualChanger) confirmLoaded(barcode string, start time.Time) error {
-	poll, window := m.confirmPoll, m.confirmWindow
+	poll := m.confirmPoll
 	if poll <= 0 {
 		poll = 30 * time.Second
 	}
-	if window <= 0 {
-		window = time.Hour
-	}
+	window := m.ackWindow()
 	for {
 		switch after := readBarcode(m.Drive); {
 		case after == barcode:

@@ -159,6 +159,7 @@ mtx -f $CH unload <slot> 0   # repeat for 1, 2, …
 | Key | Default | Meaning |
 |---|---|---|
 | `REPACK_THRESHOLD` | `50` | Percent of a tape's CAPACITY that must be dead (deleted objects) before the worker repacks it — dead space relative to what a repack can reclaim, not to the used bytes. |
+| `ACK_TIMEOUT` | `1h` | How long manual-changer prompts wait for the operator — the load ack and the MAM-unavailable confirm loop — before giving up (retry next pass). Go duration: `48h`, `90m`, `2h30m`. Bare numbers are rejected so units are never guessed. |
 | `UPLOAD_TTL_DAYS` | `7` | Multipart uploads neither completed nor aborted after this many days are tombstoned. `0` disables the sweep. |
 | `PART_MIN_BYTES` | `5242880` (5 MiB) | Smallest accepted multipart part (all but the last), enforced at CompleteMultipartUpload. Raise it on real tape (64–128 MiB keeps LTO streaming). |
 | `PART_MAX_BYTES` | `5368709120` (5 GiB) | Largest accepted part, rejected per UploadPart. |
