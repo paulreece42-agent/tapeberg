@@ -82,6 +82,18 @@ func tapeFileNumber(dev string) (int64, error) {
 // partially written data has no filemark and is overwritten by the next
 // write (the tape is marked full by the caller).
 func writeTapeFile(dev, src string) (int64, error) {
+	in, err := os.Open(src)
+	if err != nil {
+		return 0, err
+	}
+	defer in.Close()
+	return writeTapeFileStream(dev, in)
+}
+
+// writeTapeFileStream is writeTapeFile streaming from an arbitrary
+// reader — the repack write-out feeds staged buffer bytes straight to
+// the drive without a full-size temp copy.
+func writeTapeFileStream(dev string, r io.Reader) (int64, error) {
 	if err := mtRetry(dev, 5, "eod"); err != nil {
 		return 0, err
 	}
@@ -108,17 +120,12 @@ func writeTapeFile(dev, src string) (int64, error) {
 		}
 	}
 	physical := fn + 1
-	in, err := os.Open(src)
-	if err != nil {
-		return 0, err
-	}
-	defer in.Close()
 
 	out, err := os.OpenFile(dev, os.O_WRONLY, 0)
 	if err != nil {
 		return 0, err
 	}
-	werr := copyToTape(out, in)
+	werr := copyToTape(out, r)
 	if cerr := out.Close(); werr == nil {
 		werr = cerr
 	}
@@ -138,27 +145,44 @@ func writeTapeFile(dev, src string) (int64, error) {
 // readCurrentFile streams the file at the current drive position to
 // dst until its filemark, returning the sha256 hex digest.
 func readCurrentFile(dev, dst string) (string, error) {
+	f, err := os.Create(dst)
+	if err != nil {
+		return "", err
+	}
+	sha, _, rerr := readCurrentFileTo(dev, f)
+	if cerr := f.Close(); rerr == nil {
+		rerr = cerr
+	}
+	if rerr != nil {
+		return "", rerr
+	}
+	return sha, nil
+}
+
+// readCurrentFileTo streams the file at the current drive position to w
+// until its filemark, returning the sha256 hex digest and the byte
+// count. Reading stops at the filemark; a short read (drive at EOM)
+// yields the bytes read and no error — callers must check n.
+func readCurrentFileTo(dev string, w io.Writer) (string, int64, error) {
 	f, err := os.Open(dev)
 	if err != nil {
-		return "", err
+		return "", 0, err
 	}
 	defer f.Close()
-	out, err := os.Create(dst)
-	if err != nil {
-		return "", err
-	}
 	h := sha256.New()
 	buf := make([]byte, tapeChunk)
+	var n int64
 	var rerr error
 read:
 	for {
-		n, e := f.Read(buf)
-		if n > 0 {
-			if _, werr := out.Write(buf[:n]); werr != nil {
+		got, e := f.Read(buf)
+		if got > 0 {
+			if _, werr := w.Write(buf[:got]); werr != nil {
 				rerr = werr
 				break read
 			}
-			h.Write(buf[:n])
+			n += int64(got)
+			h.Write(buf[:got])
 		}
 		if e != nil {
 			if e != io.EOF {
@@ -167,37 +191,62 @@ read:
 			break read
 		}
 	}
-	if cerr := out.Close(); rerr == nil {
-		rerr = cerr
-	}
 	if rerr != nil {
-		return "", rerr
+		return "", n, rerr
 	}
-	return hex.EncodeToString(h.Sum(nil)), nil
+	return hex.EncodeToString(h.Sum(nil)), n, nil
+}
+
+// positionTapeAt positions the drive at physical file `target` (1-based,
+// counting every file on the tape). `cur` is the file the drive is known
+// to sit at the START of (0 = unknown); when cur+1 == target no
+// positioning happens — sequential parts stream back-to-back with a
+// single seek for the whole run instead of a rewind+space per file
+// (which re-shoes the drive for minutes on big objects).
+func positionTapeAt(dev string, target, cur int64) error {
+	if cur > 0 && cur+1 == target {
+		return nil
+	}
+	if err := mtRetry(dev, 5, "rewind"); err != nil {
+		return err
+	}
+	if target > 1 {
+		if err := mt(dev, "fsf", strconv.FormatInt(target-1, 10)); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // readTapeFileAt positions the drive at physical file `target` (1-based,
-// counting every file on the tape) and streams it to dst. `cur` is the
-// file the drive is known to sit at the START of (0 = unknown). After a
-// read the drive sits exactly at the start of the next file, so when
-// cur+1 == target NO positioning happens — sequential parts stream
-// back-to-back with a single seek for the whole run instead of a
-// rewind+space per file (which re-shoes the drive for minutes on big
-// objects). Returns the new cur (== target) on success.
+// counting every file on the tape) and streams it to dst. See
+// positionTapeAt for the positioning rules. Returns the new cur (==
+// target) on success.
 func readTapeFileAt(dev string, target, cur int64, dst string) (string, int64, error) {
-	if !(cur > 0 && cur+1 == target) {
-		if err := mtRetry(dev, 5, "rewind"); err != nil {
-			return "", 0, err
-		}
-		if target > 1 {
-			if err := mt(dev, "fsf", strconv.FormatInt(target-1, 10)); err != nil {
-				return "", 0, err
-			}
-		}
+	if err := positionTapeAt(dev, target, cur); err != nil {
+		return "", 0, err
 	}
 	sha, err := readCurrentFile(dev, dst)
 	if err != nil {
 		return "", 0, err
+	}
+	return sha, target, nil
+}
+
+// readTapeFileTo is readTapeFileAt streaming to an arbitrary writer —
+// the repack drain feeds tape bytes straight into the staging buffer
+// without a full-size temp copy. Returns the file's sha256 hex digest
+// and the new drive position (== target) on success.
+func readTapeFileTo(dev string, target, cur int64, w io.Writer) (string, int64, error) {
+	if err := positionTapeAt(dev, target, cur); err != nil {
+		return "", 0, err
+	}
+	sha, n, err := readCurrentFileTo(dev, w)
+	if err != nil {
+		return "", 0, err
+	}
+	if n == 0 {
+		return "", 0, fmt.Errorf("file %d read zero bytes (bad position?)", target)
 	}
 	return sha, target, nil
 }

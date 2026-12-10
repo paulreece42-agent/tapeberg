@@ -733,4 +733,48 @@ grep -q "cache: delete $WORK/cache-dir FAILED (rm e2e-cleanup-fail)" "$WORK/clea
   || fail "logging: cache cleanup failure was silent"
 echo "logging: missing cache and failed cache cleanup are visible"
 
+say "repack: staged tape drain via the repack buffer (issue #126)"
+# Fabricate dead bytes on TB0001L5 (4 tombstone objects), re-activate one
+# target tape, then repack with the threshold lowered and a dedicated
+# buffer dir. One worker pass must: drain all live files through the
+# buffer in a single sequential pass, write them to the target, retire
+# the emptied source, and leave the buffer empty. The repacked bytes
+# must still restore byte-identical.
+$PSQL -c "UPDATE tapes SET state='active' WHERE barcode='TB0002L5'" >/dev/null
+for i in 1 2 3 4; do
+  $PSQL -c "INSERT INTO objects (bucket_id, key, size_bytes, deleted_at) SELECT id, 'e2e-repack-tombstone-$i', 4096, now() FROM buckets WHERE name='tapeberg'" >/dev/null
+  $PSQL -c "INSERT INTO tape_files (tape_id, object_id, archive_id, physical_file, size_bytes) SELECT $(tapeid TB0001L5), id, 100+$i, 100+$i, 4096 FROM objects WHERE key='e2e-repack-tombstone-$i'" >/dev/null
+done
+$PSQL -c "UPDATE tapes SET written_bytes = written_bytes + 16384 WHERE barcode='TB0001L5'" >/dev/null
+LIVE=$($PSQL -c "SELECT count(*) FROM tape_files tf JOIN objects o ON o.id=tf.object_id WHERE tf.tape_id=$(tapeid TB0001L5) AND o.deleted_at IS NULL")
+[ "$LIVE" = 8 ] || fail "repack: expected 8 live files on TB0001L5, got $LIVE"
+mkdir -p "$WORK/repack-buffer"
+R=$(TAPEBERG_REPACK_THRESHOLD=1 TAPEBERG_REPACK_BUFFER="$WORK/repack-buffer" "$BIN" worker 2>&1)
+echo "$R" | grep 'worker: repack — TB0001L5' | head -4
+echo "$R" | grep -q 'TB0001L5 is [0-9]*% dead' || fail "repack: candidate line missing: $R"
+echo "$R" | grep -q 'drain complete: 8 file(s) staged' || fail "repack: drain did not stage all live files: $R"
+echo "$R" | grep -q 'TB0001L5 retired' || fail "repack: source tape was not retired: $R"
+[ "$($PSQL -c "SELECT state FROM tapes WHERE barcode='TB0001L5'")" = retired ] || fail "repack: source tape state not retired"
+[ "$($PSQL -c "SELECT count(*) FROM tape_files tf JOIN objects o ON o.id=tf.object_id WHERE tf.tape_id=$(tapeid TB0001L5) AND o.deleted_at IS NULL")" = 0 ] \
+  || fail "repack: live placements left on the source tape"
+MOVED=$($PSQL -c "SELECT count(*) FROM tape_files tf JOIN objects o ON o.id=tf.object_id WHERE tf.tape_id=$(tapeid TB0002L5) AND o.deleted_at IS NULL AND o.key LIKE 'e2e-stream-%'")
+[ "$MOVED" = 8 ] || fail "repack: $MOVED/8 repacked placements landed on TB0002L5"
+[ -z "$(ls -A "$WORK/repack-buffer")" ] || fail "repack: staged buffer entries were not cleaned: $(ls -A "$WORK/repack-buffer")"
+# The moved bytes still read back byte-identical through the normal path.
+# e2e-stream-1 is still pinned from the streaming section, so fabricate
+# the archived state — otherwise the restore would serve the cached copy
+# and prove nothing about the new placement.
+$PSQL -c "UPDATE objects SET storage_class='GLACIER', disk_path=NULL WHERE key='e2e-stream-1' AND deleted_at IS NULL" >/dev/null
+"$BIN" restore e2e-stream-1 1 --bucket tapeberg >/dev/null || fail "repack: restore of a repacked object failed"
+"$BIN" worker > "$WORK/repack-restore.log" 2>&1 || fail "repack: restore worker pass failed"
+grep -q 'restoring e2e-stream-1 from tape TB0002L5' "$WORK/repack-restore.log" \
+  || fail "repack: restore did not read the placement's new tape TB0002L5: $(grep restoring "$WORK/repack-restore.log")"
+"$BIN" get e2e-stream-1 --bucket tapeberg > "$WORK/repack-out-1" || fail "repack: get after repack failed"
+cmp "$WORK/stream-src-1" "$WORK/repack-out-1" || fail "repack: e2e-stream-1 bytes differ after repack"
+# Tombstoned bytes are reclaimed by retirement, never read: the dead
+# placements stay with the retired tape until 'tape reuse' drops them.
+[ "$($PSQL -c "SELECT count(*) FROM tape_files WHERE tape_id=$(tapeid TB0001L5)")" = 4 ] \
+  || fail "repack: dead placements should stay on the retired source until reuse"
+echo "repack: 8 live files drained through the buffer, source retired, buffer clean, bytes identical"
+
 printf '\nE2E PASS — all basic functions verified\n'

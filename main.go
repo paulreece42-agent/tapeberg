@@ -704,10 +704,14 @@ type Config struct {
 	// CacheStore is the constructed backend. Config values built
 	// directly may leave it nil; cache() then falls back to file.
 	CacheStore Cache
-	// UploadCacheStore/RestoreCacheStore are optional directional
-	// backends built by LoadConfig. Nil means "use CacheStore".
+	// UploadCacheStore/RestoreCacheStore/RepackCacheStore are optional
+	// directional backends built by LoadConfig. Nil means "use CacheStore".
 	UploadCacheStore  Cache
 	RestoreCacheStore Cache
+	RepackCacheStore  Cache
+	// RepackBufferDir is the file-backend root for the repack staging
+	// cache (REPACK_BUFFER); empty means "use BufferDir".
+	RepackBufferDir string
 	// UploadBackpressure makes uploads wait at the buffer ceiling for
 	// the worker instead of failing immediately with ErrBufferFull.
 	// Default false preserves the fail-fast 507 behavior.
@@ -893,6 +897,18 @@ func LoadConfig() (Config, error) {
 	}
 	c.RestoreBufferDir = rc.BufferDir
 	c.RestoreCacheStore = r
+	// Repack staging buffer (issue #126): the worker drains a tape being
+	// repacked through here, then streams it back out to fresh media.
+	pk, err := c.withCachePrefix("REPACK")
+	if err != nil {
+		return c, err
+	}
+	p, err := newCache(pk)
+	if err != nil {
+		return c, fmt.Errorf("repack cache: %w", err)
+	}
+	c.RepackBufferDir = pk.BufferDir
+	c.RepackCacheStore = p
 	return c, nil
 }
 

@@ -112,6 +112,26 @@ func (c Config) restoreCache() Cache {
 	return &fileCache{root: root, workspace: root, maxPct: c.BufferMaxPct}
 }
 
+// repackCache returns the staging cache the worker drains a tape
+// through while repacking it (issue #126). REPACK_CACHE selects the
+// backend and REPACK_CACHE_* overrides the generic CACHE_* settings;
+// unset values fall back to the generic cache. On a single-drive rig
+// this is typically an S3 bucket on spinning disk: big, cheap, and no
+// local-disk ceiling.
+func (c Config) repackCache() Cache {
+	if c.RepackCacheStore != nil {
+		return c.RepackCacheStore
+	}
+	if c.CacheStore != nil {
+		return c.CacheStore
+	}
+	root := c.BufferDir
+	if c.RepackBufferDir != "" {
+		root = c.RepackBufferDir
+	}
+	return &fileCache{root: root, workspace: root, maxPct: c.BufferMaxPct}
+}
+
 // withCachePrefix returns a Config whose cache settings are read from
 // <PREFIX>_CACHE, <PREFIX>_BUFFER and <PREFIX>_CACHE_S3_* on top of c.
 // This is how upload_cache/restore_cache independently override the

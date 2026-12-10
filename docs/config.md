@@ -49,6 +49,8 @@ live in the catalog — see [model.md](model.md).
 | `RESTORE_CACHE` | `CACHE` | Restore-side cache backend: `file` or `s3`. Overrides `CACHE` for restored/pinned bytes only. |
 | `UPLOAD_BUFFER` | `BUFFER` | Upload-side directory. For an upload backend of `file`, this is the cache root; for `s3`, it is only the transient workspace. |
 | `RESTORE_BUFFER` | `BUFFER` | Restore-side directory. For a restore backend of `file`, this is the cache root; for `s3`, it is only the transient workspace. |
+| `REPACK_CACHE` | `CACHE` | Repack staging backend: `file` or `s3`. Overrides `CACHE` for repack staging only. |
+| `REPACK_BUFFER` | `BUFFER` | Repack staging directory. For a repack backend of `file`, this is the cache root; for `s3`, it is only the transient workspace. The worker drains a tape being repacked through here (issue #126), so size it for a full tape's live bytes — on a single-drive rig an S3 bucket on bulk disk is the natural fit. |
 | `CHANGER` | `robot` | `robot` (autochanger via `mtx`) or `manual` (a human loads tapes when pinged, then runs `tapeberg ack`). |
 | `CHANGER_DEV` | auto-discovered | Robot mode: the changer for `mtx -f`. Unset = the first `mediumx` device `lsscsi -g` lists — fine with one library, ambiguous with two. Set it to the changer's `/dev/tape/by-id/…-changer` name. **Not** `/dev/schN`: `mtx` fails on it (`READ ELEMENT STATUS Command Failed`). |
 | `ACK_DIR` | `/run/tapeberg` | Manual mode: where the worker writes its prompt and `tapeberg ack` writes the acknowledgement. |
@@ -77,10 +79,18 @@ Each direction has its own full set of cache settings: `UPLOAD_CACHE`,
 `UPLOAD_BUFFER`, `UPLOAD_CACHE_S3_ENDPOINT`, `UPLOAD_CACHE_S3_BUCKET`,
 `UPLOAD_CACHE_S3_PREFIX`, `UPLOAD_CACHE_S3_REGION`, `UPLOAD_CACHE_S3_KEY`,
 `UPLOAD_CACHE_S3_SECRET`, and `UPLOAD_CACHE_S3_PATH_STYLE`; the
-`RESTORE_`-prefixed equivalents work the same way. Any setting that is
-not overridden falls back to the generic `CACHE` / `BUFFER` /
-`CACHE_S3_*` value. The worker lock and generic transient workspace stay
-under `BUFFER`.
+`RESTORE_`-prefixed equivalents work the same way, as do the
+`REPACK_`-prefixed ones for the worker's repack staging buffer. Any
+setting that is not overridden falls back to the generic `CACHE` /
+`BUFFER` / `CACHE_S3_*` value. The worker lock and generic transient
+workspace stay under `BUFFER`.
+
+The repack buffer deserves a note: while repacking, the worker drains
+the entire source tape's live bytes through it before writing anything
+back out, so it must hold a full tape's worth of live data (1.5 TB on
+LTO-5). An `s3` backend has no local-disk ceiling; the `file` backend
+pre-checks `BUFFER_MAX_PCT` and skips the tape with a warning if the
+drain would not fit.
 
 Every `CACHE*` key works in the conf file as well as the environment:
 `cache_s3_endpoint = http://...` is equivalent to
