@@ -24,7 +24,7 @@ var errArchiveWaiting = errors.New("archives waiting for media")
 func newChanger(cfg Config) (Changer, error) {
 	switch cfg.ChangerMode {
 	case "manual":
-		return &ManualChanger{AckDir: cfg.AckDir, Drive: cfg.Drive, Notify: NewNotifierFromEnv()}, nil
+		return &ManualChanger{AckDir: cfg.AckDir, Drive: cfg.Drive, Notify: NewNotifierFromEnv(), AckWindow: cfg.AckTimeout}, nil
 	case "robot":
 		return NewRobotChanger(cfg.ChangerDev)
 	}
@@ -281,14 +281,15 @@ func publishLocalCacheFile(ctx context.Context, cfg Config, hint, path string) (
 // cache and returns its locator plus the sha256 read from tape. S3 uses
 // a transient scratch file because tape reads need a local destination;
 // the file backend writes straight into the restore cache directory.
-func restoreTapeToCache(ctx context.Context, cfg Config, hint, name, dev string, physical int64) (locator, sha string, err error) {
+// bc is the loaded tape's barcode, for the tape I/O log lines.
+func restoreTapeToCache(ctx context.Context, cfg Config, hint, name, dev, bc string, physical int64) (locator, sha string, err error) {
 	c := cfg.restoreCache()
 	if c.Kind() == "file" {
 		if err := os.MkdirAll(c.Workspace(), 0o755); err != nil {
 			return "", "", err
 		}
 		dst := filepath.Join(c.Workspace(), name)
-		sha, err := readTapeFile(dev, physical, dst)
+		sha, err := readTapeFile(dev, bc, physical, dst)
 		if err != nil {
 			_ = removeScratchLogged(dst, "failed restore")
 			return "", "", err
@@ -304,7 +305,7 @@ func restoreTapeToCache(ctx context.Context, cfg Config, hint, name, dev string,
 	}
 	tmpPath := tmp.Name()
 	closeLogged(tmp, "restore scratch file")
-	sha, err = readTapeFile(dev, physical, tmpPath)
+	sha, err = readTapeFile(dev, bc, physical, tmpPath)
 	if err != nil {
 		_ = removeScratchLogged(tmpPath, "failed restore")
 		return "", "", err

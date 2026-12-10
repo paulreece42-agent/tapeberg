@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"os"
 	"syscall"
+	"time"
 	"unsafe"
 )
 
@@ -69,6 +70,7 @@ type tapeWriteSession struct {
 	files         int
 	dirty         bool // writes since the last MTWEOF 0 barrier
 	used          bool // a normal archive path mounted a tape and owes an unload
+	openedAt      time.Time
 }
 
 func (s *tapeWriteSession) active() bool { return s != nil && s.fd != nil }
@@ -113,7 +115,8 @@ func (s *tapeWriteSession) start(dev, barcode string) error {
 	s.nextPhysical = fn + 1
 	s.startPhysical = fn + 1
 	s.files = 0
-	logf(slog.LevelDebug, "worker: %s: tape session open at physical file %d", barcode, s.startPhysical)
+	s.openedAt = time.Now()
+	logf(slog.LevelInfo, "tape %s: write session open at physical file %d", barcode, s.startPhysical)
 	return nil
 }
 
@@ -154,12 +157,13 @@ func (s *tapeWriteSession) flush() error {
 	if s == nil || s.fd == nil || !s.dirty {
 		return nil
 	}
+	fstart := time.Now()
 	if err := writeTapeFlush(s.fd); err != nil {
 		logf(slog.LevelError, "worker: %s: tape flush FAILED: %v", s.barcode, err)
 		return err
 	}
 	s.dirty = false
-	logf(slog.LevelDebug, "worker: %s: tape flush barrier complete", s.barcode)
+	logf(slog.LevelInfo, "tape %s: flush barrier complete in %s", s.barcode, tapeDurs(time.Since(fstart)))
 	return nil
 }
 
@@ -175,7 +179,7 @@ func (s *tapeWriteSession) close() error {
 	s.fd = nil
 	err := fd.Close()
 	if s.files > 0 {
-		logf(slog.LevelInfo, "worker: %s: wrote %d file(s) in one tape session (physical %d-%d)", s.barcode, s.files, s.startPhysical, s.nextPhysical-1)
+		logf(slog.LevelInfo, "tape %s: write session closed: wrote %d file(s) (physical %d-%d) in %s", s.barcode, s.files, s.startPhysical, s.nextPhysical-1, tapeDurs(time.Since(s.openedAt)))
 	}
 	s.barcode = ""
 	s.nextPhysical = 0

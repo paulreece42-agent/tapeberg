@@ -38,7 +38,7 @@ func TestConfirmLoadedMAMRevives(t *testing.T) {
 	stubReadBarcode(t, func(drive string) string {
 		return "TB0010L5" // healthy MAM: instant confirmation
 	})
-	if err := c.confirmLoaded("TB0010L5"); err != nil {
+	if err := c.confirmLoaded("TB0010L5", time.Now()); err != nil {
 		t.Fatalf("healthy MAM should confirm the load, got %v", err)
 	}
 }
@@ -55,7 +55,7 @@ func TestConfirmLoadedFreshAckTrusted(t *testing.T) {
 			t.Error(werr)
 		}
 	})
-	if err := c.confirmLoaded("TB0010L5"); err != nil {
+	if err := c.confirmLoaded("TB0010L5", time.Now()); err != nil {
 		t.Fatalf("a fresh confirm-ack must be an explicit confirmation, got %v", err)
 	}
 	if ackExists(c.AckDir) {
@@ -76,7 +76,7 @@ func TestConfirmLoadedMAMRevivesLate(t *testing.T) {
 		}
 		return "TB0010L5" // operator reseats the cart, MAM returns
 	})
-	if err := c.confirmLoaded("TB0010L5"); err != nil {
+	if err := c.confirmLoaded("TB0010L5", time.Now()); err != nil {
 		t.Fatalf("MAM revival should confirm the load, got %v", err)
 	}
 	if ackExists(c.AckDir) {
@@ -87,7 +87,7 @@ func TestConfirmLoadedMAMRevivesLate(t *testing.T) {
 func TestConfirmLoadedWrongTapeStillFails(t *testing.T) {
 	c := confirmChanger(t)
 	stubReadBarcode(t, func(drive string) string { return "TB9999L5" })
-	err := c.confirmLoaded("TB0010L5")
+	err := c.confirmLoaded("TB0010L5", time.Now())
 	if err == nil {
 		t.Fatal("a readable WRONG tape must still be a hard error")
 	}
@@ -99,7 +99,7 @@ func TestConfirmLoadedWrongTapeStillFails(t *testing.T) {
 func TestConfirmLoadedSilenceGivesUp(t *testing.T) {
 	c := confirmChanger(t)
 	stubReadBarcode(t, func(drive string) string { return "" })
-	err := c.confirmLoaded("TB0010L5")
+	err := c.confirmLoaded("TB0010L5", time.Now())
 	if err == nil {
 		t.Fatal("silence (no MAM repair, no ack) must give up instead of proceeding on trust")
 	}

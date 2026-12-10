@@ -8,6 +8,7 @@
 //	TAPEBERG_CHANGER      robot | manual (default robot)
 //	TAPEBERG_CHANGER_DEV  /dev/sgN for robot mode (default: auto-discover)
 //	TAPEBERG_ACK_DIR      prompt/ack dir for manual mode (default /run/tapeberg)
+//	TAPEBERG_ACK_TIMEOUT  manual-changer prompt wait before giving up (default 1h)
 //	TAPEBERG_TAPE_FLUSH_FILES  normal archive files per sync flush (default 200)
 //	TAPEBERG_TAPE_FLUSH_BYTES  normal archive bytes per sync flush (default 32GB)
 package main
@@ -22,6 +23,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"time"
 )
 
 const usageText = `tapeberg — a personal Glacier on your own tape
@@ -473,6 +475,24 @@ func envBool(key string, def bool) (bool, error) {
 	return b, nil
 }
 
+// envDuration parses a Go duration string ("48h", "90m", "2h30m").
+// Bare integers are REJECTED on purpose: "48" meaning 48 hours vs 48
+// seconds is exactly the kind of ambiguity that strands an operator.
+func envDuration(key string, def time.Duration) (time.Duration, error) {
+	v := os.Getenv(key)
+	if v == "" {
+		return def, nil
+	}
+	d, err := time.ParseDuration(v)
+	if err != nil {
+		return 0, fmt.Errorf("%s: %w (want e.g. 48h, 90m, 2h30m; bare numbers are rejected so units are never guessed)", key, err)
+	}
+	if d <= 0 {
+		return 0, fmt.Errorf("%s: must be positive, got %s", key, d)
+	}
+	return d, nil
+}
+
 func envPositiveInt(key string, def int) (int, error) {
 	v := os.Getenv(key)
 	if v == "" {
@@ -685,7 +705,13 @@ type Config struct {
 	ChangerMode      string
 	ChangerDev       string
 	AckDir           string
-	Pool             string // tape pool this rig draws from (isolation)
+	// AckTimeout is how long manual-changer prompts (load acks and the
+	// MAM-unavailable confirm loop) wait for the operator before giving
+	// up (TAPEBERG_ACK_TIMEOUT, default 1h). Tape moves are physical:
+	// an overnight repack that needs a swap at 4am should still be
+	// waiting at 9am.
+	AckTimeout time.Duration
+	Pool       string // tape pool this rig draws from (isolation)
 	// Schema is the Postgres schema holding the catalog (TAPEBERG_SCHEMA,
 	// default public). Used by backup-catalog's pg_dump -n; keep it in
 	// sync with the search_path the rest of the binary uses.
@@ -815,6 +841,11 @@ func LoadConfig() (Config, error) {
 		return c, err
 	}
 	c.CacheS3PathStyle = pathStyle
+	ackTimeout, err := envDuration("TAPEBERG_ACK_TIMEOUT", time.Hour)
+	if err != nil {
+		return c, err
+	}
+	c.AckTimeout = ackTimeout
 	backpressure, err := envBool("TAPEBERG_UPLOAD_BACKPRESSURE", false)
 	if err != nil {
 		return c, err

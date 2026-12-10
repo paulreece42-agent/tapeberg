@@ -100,10 +100,13 @@ func (r *RobotChanger) Load(barcode string) error {
 	if err != nil {
 		return err
 	}
+	start := time.Now()
+	logf(slog.LevelInfo, "changer: loading %s (slot %d)", barcode, slot)
 	if out, err := exec.Command("mtx", "-f", r.Dev, "load", strconv.Itoa(slot)).CombinedOutput(); err != nil {
 		return fmt.Errorf("mtx load %d: %w: %s", slot, err, strings.TrimSpace(string(out)))
 	}
 	time.Sleep(time.Second) // mount settle (rig-verified race)
+	logf(slog.LevelInfo, "changer: %s loaded in %s", barcode, tapeDurs(time.Since(start)))
 	return nil
 }
 
@@ -131,9 +134,12 @@ func (r *RobotChanger) loadedBarcode() (string, error) {
 }
 
 func (r *RobotChanger) Unload() error {
+	start := time.Now()
+	logf(slog.LevelInfo, "changer: unloading tape")
 	if out, err := exec.Command("mtx", "-f", r.Dev, "unload").CombinedOutput(); err != nil {
 		return fmt.Errorf("mtx unload: %w: %s", err, strings.TrimSpace(string(out)))
 	}
+	logf(slog.LevelInfo, "changer: tape unloaded in %s", tapeDurs(time.Since(start)))
 	return nil
 }
 
@@ -182,10 +188,13 @@ func (r *RobotChanger) LoadInto(barcode string, dte int) error {
 	if err != nil {
 		return err
 	}
+	start := time.Now()
+	logf(slog.LevelInfo, "changer: loading %s (slot %d, DTE %d)", barcode, slot, dte)
 	if out, err := exec.Command("mtx", "-f", r.Dev, "load", strconv.Itoa(slot), strconv.Itoa(dte)).CombinedOutput(); err != nil {
 		return fmt.Errorf("mtx load %d dte %d: %w: %s", slot, dte, err, strings.TrimSpace(string(out)))
 	}
 	time.Sleep(time.Second) // mount settle (rig-verified race)
+	logf(slog.LevelInfo, "changer: %s loaded into DTE %d in %s", barcode, dte, tapeDurs(time.Since(start)))
 	return nil
 }
 
@@ -207,9 +216,12 @@ func (r *RobotChanger) UnloadDTE(dte int) error {
 	if m == nil {
 		return fmt.Errorf("cannot find origin slot for DTE %d — unload it by hand", dte)
 	}
+	start := time.Now()
+	logf(slog.LevelInfo, "changer: unloading DTE %d", dte)
 	if out, err := exec.Command("mtx", "-f", r.Dev, "unload", m[1], strconv.Itoa(dte)).CombinedOutput(); err != nil {
 		return fmt.Errorf("mtx unload %s %d: %w: %s", m[1], dte, err, strings.TrimSpace(string(out)))
 	}
+	logf(slog.LevelInfo, "changer: DTE %d unloaded in %s", dte, tapeDurs(time.Since(start)))
 	return nil
 }
 
@@ -220,10 +232,25 @@ type ManualChanger struct {
 	Drive  string
 	Notify *Notifier // optional: ping a human when their hands are needed
 
-	// confirmPoll / confirmWindow shape the MAM-unavailable confirm
-	// loop in Load (defaults 30s / 1h); tests shorten both.
+	// AckWindow bounds every wait on the operator: the load ack and the
+	// MAM-unavailable confirm loop (default 1h when unset; wired from
+	// TAPEBERG_ACK_TIMEOUT). confirmPoll shapes only the confirm loop's
+	// re-read cadence (default 30s); tests shorten both.
+	AckWindow     time.Duration
 	confirmPoll   time.Duration
 	confirmWindow time.Duration
+}
+
+// ackWindow returns the configured operator-wait bound, defaulting to
+// one hour when unset (tests and direct construction).
+func (m *ManualChanger) ackWindow() time.Duration {
+	if m.AckWindow > 0 {
+		return m.AckWindow
+	}
+	if m.confirmWindow > 0 {
+		return m.confirmWindow
+	}
+	return time.Hour
 }
 
 // notify pings the human on every configured channel (best effort).
@@ -246,7 +273,8 @@ func (m *ManualChanger) writePrompt(text string) error {
 
 func (m *ManualChanger) waitAck(want string) error {
 	ack := m.AckDir + "/" + ackFile
-	deadline := time.Now().Add(time.Hour)
+	window := m.ackWindow()
+	deadline := time.Now().Add(window)
 	for time.Now().Before(deadline) {
 		if b, err := os.ReadFile(ack); err == nil && strings.TrimSpace(string(b)) == want {
 			os.Remove(ack)
@@ -255,7 +283,7 @@ func (m *ManualChanger) waitAck(want string) error {
 		}
 		time.Sleep(2 * time.Second)
 	}
-	return fmt.Errorf("no manual-changer ack for %q within an hour — giving up", want)
+	return fmt.Errorf("no manual-changer ack for %q within %s — giving up", want, tapeDurs(window))
 }
 
 // readBarcode is the drive-MAM reader the changer's load verification
@@ -282,6 +310,7 @@ func (m *ManualChanger) eject() {
 }
 
 func (m *ManualChanger) Load(barcode string) error {
+	start := time.Now()
 	// Ask the DRIVE, not the catalog: LTO cartridges report their own
 	// barcode via READ ATTRIBUTE (MAM 0x0806), so we know exactly which
 	// tape is loaded. Same tape = no swap, no ping, no prompt.
@@ -304,7 +333,9 @@ DRIVE: %s
 
 Insert tape %s into the drive, then acknowledge:
   tapeberg ack %s
-`, barcode, m.Drive, barcode, barcode)); err != nil {
+
+(This prompt gives up in %s.)
+`, barcode, m.Drive, barcode, barcode, tapeDurs(m.ackWindow()))); err != nil {
 		return err
 	}
 	logf(slog.LevelWarn, "MANUAL CHANGER: load %s into %s — waiting for 'tapeberg ack %s'", barcode, m.Drive, barcode)
@@ -313,7 +344,7 @@ Insert tape %s into the drive, then acknowledge:
 		return err
 	}
 	// The drive verifies the human put in the RIGHT tape.
-	return m.confirmLoaded(barcode)
+	return m.confirmLoaded(barcode, start)
 }
 
 // confirmLoaded verifies the requested tape is actually the one in the
@@ -327,20 +358,18 @@ Insert tape %s into the drive, then acknowledge:
 // `tapeberg ack <barcode>` as the operator's explicit, repeated
 // confirmation that their hands put in the right tape; an operator
 // recovery path (cart reseated, CM comes back) is picked up on the
-// next read. Silence for confirmWindow (default 1h) gives up without
-// writing anything.
-func (m *ManualChanger) confirmLoaded(barcode string) error {
-	poll, window := m.confirmPoll, m.confirmWindow
+// next read. Silence for the ack window (TAPEBERG_ACK_TIMEOUT, default
+// 1h) gives up without writing anything.
+func (m *ManualChanger) confirmLoaded(barcode string, start time.Time) error {
+	poll := m.confirmPoll
 	if poll <= 0 {
 		poll = 30 * time.Second
 	}
-	if window <= 0 {
-		window = time.Hour
-	}
+	window := m.ackWindow()
 	for {
 		switch after := readBarcode(m.Drive); {
 		case after == barcode:
-			logf(slog.LevelWarn, "MANUAL CHANGER: drive confirms %s loaded", barcode)
+			logf(slog.LevelWarn, "MANUAL CHANGER: drive confirms %s loaded (after %s)", barcode, tapeDurs(time.Since(start)))
 			return nil
 		case after == "":
 			// Loud confirm loop, not trust (issue #57).
