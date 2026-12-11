@@ -224,6 +224,68 @@ VTL-backed tapeberg catalog:
 7. Ceph version and tapeberg commit recorded above, with synthetic
    bucket/key names in the captured results.
 
+## Part sizing and tape metadata at scale
+
+Tapeberg stores one S3 multipart part as one staged file, one
+`tape_files` row, and one physical tape file with its own filemark.
+RGW's cloud transition defaults to small parts (`multipart_min_part_size`
+defaults to 5 MiB), so a terabyte-tiered at 5 MiB parts becomes ~200,000
+physical tape files. The Postgres rows are the cheap part; the real cost
+is on tape: one filemark per part (real capacity overhead), one `mt`
+positioning per part on verify, and N repositions when RGW restores an
+N-part object. EOD positioning also scans filemarks sequentially, so
+tapes with very high file counts write and drain slower.
+
+There is no hard ceiling on files per tape to hit first: `tape_files.
+physical_file` is a bigint and neither the st driver nor tapeberg
+enforces a file-count cap. The limit is economic, not a cliff.
+
+### Set part sizes in the tier config (do this first)
+
+The cloud tier accepts the same multipart knobs as `cloud-s3`, per
+storage class (values are bytes; sizes below are examples):
+
+```sh
+radosgw-admin zonegroup placement modify --rgw-zonegroup default \
+  --placement-id default-placement --storage-class TAPE \
+  --tier-config=multipart_sync_threshold=1073741824,\
+multipart_min_part_size=1073741824,...
+```
+
+- `multipart_sync_threshold`: objects at least this size transition via
+  multipart upload.
+- `multipart_min_part_size`: smallest part RGW will send; raise it to
+  1 GiB (or up to 5 GiB) so tiered objects arrive as few big parts.
+
+Tapeberg is already sized for this: `TAPEBERG_PART_MAX_BYTES` defaults
+to 5 GiB (the S3 part-size maximum), and `TAPEBERG_TAPE_FLUSH_FILES`
+(default 200) batches tape syncs regardless of part count. This one
+config change moves ~200k files/TB to ~1000-2000 files/TB and needs no
+tapeberg code.
+
+### Coalescing parts in tapeberg (not implemented)
+
+If non-RGW clients can force tiny parts onto the same buckets, the
+fallback is tapeberg-side coalescing. The sketch, in preference order:
+
+1. **Worker-side merge at archive time** (preferred): group adjacent
+   parts of one object and write them as one tape file of up to 5 GiB.
+   Touches the shared write path (`tape.WriteBatch`), per-part
+   `archive_requests` grouping, and a schema change — `tape_files` has
+   no intra-file offset column, so either placements are renumbered
+   (losing per-part hash history) or offsets are added (manual psql
+   migration). Verify and restore both learn "one tape file spans parts
+   N..M".
+2. **Merge at `CompleteUpload`**: parts are staged on disk then, so it
+   is simple concatenation — but it is synchronous in the S3 request
+   (the lifecycle transition waits out a full re-read/re-write) and has
+   the same schema consequences.
+3. **Repack-time coalescing**: rides on the Repack 2.0 design (#134,
+   not implemented) and only fixes tapes when repack actually runs.
+
+Treat this as its own milestone, not a bolt-on; the tier config above
+captures most of the win for zero risk.
+
 ## Operational notes
 
 - Lifecycle runs once a day by default (`rgw_lifecycle_work_time`);
