@@ -10,11 +10,13 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"net"
 	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/minio/minio-go/v7"
@@ -45,6 +47,9 @@ type Cache interface {
 	Kind() string
 	Describe() string
 	Put(ctx context.Context, hint string, r io.Reader) (Object, error)
+	// PutKey writes r to a deterministic relative key (overwriting in
+	// place on retry so crash-resume never leaves duplicate objects).
+	PutKey(ctx context.Context, key string, r io.Reader) (Object, error)
 	Get(ctx context.Context, locator string) (io.ReadCloser, error)
 	OpenSeeker(ctx context.Context, locator string) (io.ReadSeekCloser, error)
 	Stat(ctx context.Context, locator string) (Info, error)
@@ -167,6 +172,18 @@ type BackpressureCache struct {
 }
 
 func (c *BackpressureCache) Put(ctx context.Context, hint string, r io.Reader) (Object, error) {
+	return c.putWithRetry(ctx, func() (Object, error) {
+		return c.Cache.Put(ctx, hint, r)
+	})
+}
+
+func (c *BackpressureCache) PutKey(ctx context.Context, key string, r io.Reader) (Object, error) {
+	return c.putWithRetry(ctx, func() (Object, error) {
+		return c.Cache.PutKey(ctx, key, r)
+	})
+}
+
+func (c *BackpressureCache) putWithRetry(ctx context.Context, fn func() (Object, error)) (Object, error) {
 	poll := c.poll
 	if poll <= 0 {
 		poll = time.Second
@@ -176,7 +193,7 @@ func (c *BackpressureCache) Put(ctx context.Context, hint string, r io.Reader) (
 	for {
 		err := c.CheckWritable()
 		if err == nil {
-			st, perr := c.Cache.Put(ctx, hint, r)
+			st, perr := fn()
 			if perr == nil || !errors.Is(perr, ErrBufferFull) {
 				return st, perr
 			}
@@ -243,13 +260,33 @@ func (c *FileCache) Put(_ context.Context, hint string, r io.Reader) (Object, er
 	if hint == "" {
 		hint = "obj-"
 	}
-	out, err := os.CreateTemp(c.root, hint+"*")
+	return c.writeFile(hint+"*", "", r)
+}
+
+func (c *FileCache) PutKey(_ context.Context, key string, r io.Reader) (Object, error) {
+	if err := c.CheckWritable(); err != nil {
+		return Object{}, err
+	}
+	rel := filepath.Clean(filepath.FromSlash(strings.TrimLeft(key, "/")))
+	if rel == "." || rel == "" || strings.HasPrefix(rel, "..") || filepath.IsAbs(rel) {
+		return Object{}, fmt.Errorf("invalid cache key %q", key)
+	}
+	dst := filepath.Join(c.root, rel)
+	if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
+		return Object{}, err
+	}
+	return c.writeFile(".tmp-*", dst, r)
+}
+
+func (c *FileCache) writeFile(tempPattern, finalPath string, r io.Reader) (Object, error) {
+	out, err := os.CreateTemp(c.root, tempPattern)
 	if err != nil {
 		return Object{}, err
 	}
 	path := out.Name()
 	if err := out.Chmod(0o644); err != nil {
 		out.Close()
+		_ = logx.RemoveScratchLogged(path, "failed cache chmod")
 		return Object{}, err
 	}
 	ok := false
@@ -266,6 +303,12 @@ func (c *FileCache) Put(_ context.Context, hint string, r io.Reader) (Object, er
 	}
 	if err := out.Close(); err != nil {
 		return Object{}, err
+	}
+	if finalPath != "" {
+		if err := os.Rename(path, finalPath); err != nil {
+			return Object{}, err
+		}
+		path = finalPath
 	}
 	ok = true
 	return Object{
@@ -302,7 +345,31 @@ func (c *FileCache) Delete(_ context.Context, locator string) error {
 	if err := os.Remove(locator); err != nil && !os.IsNotExist(err) {
 		return err
 	}
+	c.pruneEmptyDirs(filepath.Dir(locator))
 	return nil
+}
+
+// pruneEmptyDirs removes empty subdirectories created by PutKey inside
+// c.root without ever removing c.root itself.
+func (c *FileCache) pruneEmptyDirs(dir string) {
+	if c.root == "" {
+		return
+	}
+	root := filepath.Clean(c.root)
+	for {
+		dir = filepath.Clean(dir)
+		if dir == root || dir == "." || dir == string(filepath.Separator) {
+			return
+		}
+		rel, err := filepath.Rel(root, dir)
+		if err != nil || rel == "." || strings.HasPrefix(rel, "..") {
+			return
+		}
+		if err := os.Remove(dir); err != nil {
+			return
+		}
+		dir = filepath.Dir(dir)
+	}
 }
 
 func (c *FileCache) LocalPath(_ context.Context, locator string) (string, func(), error) {
@@ -454,10 +521,21 @@ func ParseS3Locator(locator string) (bucket, key string, err error) {
 }
 
 func (c *S3Cache) Put(ctx context.Context, hint string, r io.Reader) (Object, error) {
+	return c.putObject(ctx, c.keyFor(hint), r)
+}
+
+func (c *S3Cache) PutKey(ctx context.Context, key string, r io.Reader) (Object, error) {
+	clean := strings.TrimLeft(strings.TrimSpace(key), "/")
+	if clean == "" || strings.Contains(clean, "..") {
+		return Object{}, fmt.Errorf("invalid S3 cache key %q", key)
+	}
+	return c.putObject(ctx, c.prefix+clean, r)
+}
+
+func (c *S3Cache) putObject(ctx context.Context, key string, r io.Reader) (Object, error) {
 	if err := c.ensureBucket(ctx); err != nil {
 		return Object{}, err
 	}
-	key := c.keyFor(hint)
 	sh, mh := sha256.New(), md5.New()
 	cw := &countWriter{}
 	body := io.TeeReader(r, io.MultiWriter(sh, mh, cw))
@@ -567,4 +645,32 @@ func isS3NotFound(err error) bool {
 	}
 	resp := minio.ToErrorResponse(err)
 	return resp.Code == "NoSuchKey" || resp.Code == "NoSuchBucket" || resp.StatusCode == 404
+}
+
+// IsTransient reports whether a cache operation error is likely
+// recoverable on retry (e.g. external S3 endpoint temporarily
+// unreachable or returning 5xx/429) rather than a missing object or
+// permanent bad locator.
+func IsTransient(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, os.ErrNotExist) || isS3NotFound(err) {
+		return false
+	}
+	if errors.Is(err, context.DeadlineExceeded) ||
+		errors.Is(err, syscall.ECONNREFUSED) ||
+		errors.Is(err, syscall.ECONNRESET) ||
+		errors.Is(err, syscall.EHOSTUNREACH) ||
+		errors.Is(err, syscall.ENETUNREACH) ||
+		errors.Is(err, syscall.ETIMEDOUT) ||
+		errors.Is(err, io.ErrUnexpectedEOF) {
+		return true
+	}
+	var ne net.Error
+	if errors.As(err, &ne) {
+		return true
+	}
+	resp := minio.ToErrorResponse(err)
+	return resp.StatusCode >= 500 || resp.StatusCode == 429 || resp.StatusCode == 408
 }

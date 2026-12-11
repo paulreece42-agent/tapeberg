@@ -63,7 +63,7 @@ func PickTape(db *sql.DB, pool string, size int64, fullFloorPct int, exclude ...
 	}
 	const base = `SELECT t.id, t.barcode, t.capacity_bytes, t.written_bytes
 		FROM tapes t JOIN tape_pools p ON p.id = t.pool_id
-		WHERE p.name = $2 AND t.state = 'active' AND NOT t.is_cleaning
+		WHERE p.name = $2 AND t.state = 'active' AND NOT t.is_cleaning AND NOT t.reprieved
 		  AND ($3::bigint[] IS NULL OR t.id != ALL($3::bigint[]))
 		  AND t.written_bytes + $1 <= t.capacity_bytes
 		  AND ($4 <= 0 OR t.capacity_bytes - t.written_bytes >= t.capacity_bytes * $4 / 100)

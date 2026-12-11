@@ -40,6 +40,9 @@ usage:
   tapeberg tape add <barcode> [capacity] [--pool P]  register a tape (capacity like 1500GB; default 1500GB, LTO-5; pool default $TAPEBERG_POOL)
   tapeberg tape mv <barcode>... --to <pool>   move tapes (and the objects on them) to another pool/library
   tapeberg tape set-state <barcode> active|full|retired   e.g. stop writes to a tape, or retire an empty one
+  tapeberg tape reprieve <barcode> [--clear]   exclude a tape from new archive placement (or clear)
+  tapeberg tape safe-to-destroy <barcode>   exit 0 only when the catalog proves the tape can be erased safely
+  tapeberg tape repack <barcode> [--dry-run] [--no-destroy] [--resume]   drain, re-archive, verify, and self-reuse a tape
   tapeberg tape reuse <barcode>      put a retired, fully dead tape back in service (erase it first)
   tapeberg tape rm <barcode>... [--force]   unregister a tape from the catalog (retired, or --force for a never-written one)
   tapeberg pool ls                   list pools: tapes by state, bound buckets, usage, EC policy

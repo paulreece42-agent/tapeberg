@@ -84,6 +84,9 @@ func (s *WriteSession) Start(dev, barcode string) error {
 		return fmt.Errorf("tape session already active on %s", s.barcode)
 	}
 	s.used = true
+	if err := CheckWritableTape(dev, barcode); err != nil {
+		return err
+	}
 	fn, err := EODPosition(dev)
 	if err != nil {
 		return err

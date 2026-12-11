@@ -1,13 +1,17 @@
 // The archive half of the worker pass: drain pending archive requests
 // oldest-first, batching consecutive same-tape writes into one tape
-// session behind CTA-style flush barriers.
+// session behind CTA-style flush barriers. Both normal uploads and
+// repack phase-2 relocations share executeTapeWrite.
 package worker
 
 import (
 	"context"
+	"crypto/sha256"
 	"database/sql"
+	"encoding/hex"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 
 	"github.com/paulreece42/tapeberg/internal/cache"
@@ -17,60 +21,136 @@ import (
 	"github.com/paulreece42/tapeberg/internal/tape"
 )
 
+type tapeWriteSpec struct {
+	req            catalog.ArchiveReq
+	label          string
+	expectedSHA256 string
+	missingFatal   bool
+	pickTape       func(exclude []int64) (*catalog.Tape, error)
+	assign         func(tapeID int64) error
+	requeue        func() error
+	fail           func(msg string) error
+	finalize       func(tp *catalog.Tape, physical int64) error
+	abort          func() error
+}
+
 func archiveOne(db *sql.DB, cfg config.Config, ch tape.Changer, req *catalog.ArchiveReq, target *tape.WriteTarget, batch *archiveBatch) error {
 	if target == nil {
 		target = &tape.WriteTarget{Sess: &tape.WriteSession{}, Ch: ch, Drive: cfg.Drive}
 	}
-	sess := target.Sess
-	ownBatch := false
-	if batch == nil {
-		batch = newArchiveBatch(db, cfg, sess)
-		ownBatch = true
-	}
 	if ec, err := catalog.PoolEC(db, cfg.Pool); err != nil {
 		return err
 	} else if ec != nil {
-		if err := batch.Flush(); err != nil {
-			return err
+		if batch != nil {
+			if err := batch.Flush(); err != nil {
+				return err
+			}
 		}
 		target.Release()
 		return ecArchive(db, cfg, ch, req, ec)
 	}
+	spec := tapeWriteSpec{
+		req:   *req,
+		label: archiveLogLabel(req),
+		pickTape: func(excl []int64) (*catalog.Tape, error) {
+			return catalog.PickTape(db, cfg.Pool, req.Size, cfg.TapeFullFloorPct, excl...)
+		},
+		assign:  func(tapeID int64) error { return catalog.SetArchiveAssigned(db, req.ID, tapeID) },
+		requeue: func() error { return catalog.SetArchivePending(db, req.ID) },
+		fail: func(msg string) error {
+			return catalog.FailArchive(db, req.ID, msg)
+		},
+	}
+	return executeTapeWrite(db, cfg, target, batch, spec)
+}
+
+func executeTapeWrite(db *sql.DB, cfg config.Config, target *tape.WriteTarget, batch *archiveBatch, spec tapeWriteSpec, exclude ...int64) error {
+	ownBatch := false
+	if batch == nil {
+		batch = newArchiveBatch(db, cfg, target.Sess)
+		ownBatch = true
+	}
+	cacheBackend := cfg.CacheForLocator(spec.req.DiskPath)
+	// S3Cache.Get is lazy (it does not hit the endpoint until Read), so
+	// probe Stat before mounting a tape when reading from S3; transient
+	// S3/network outages pause the queue rather than failing requests.
+	if cacheBackend.Kind() == "s3" {
+		info, statErr := cacheBackend.Stat(context.Background(), spec.req.DiskPath)
+		if statErr != nil {
+			if cache.IsTransient(statErr) {
+				return fmt.Errorf("%w: cache %s unreachable: %v", errArchiveWaiting, cacheBackend.Describe(), statErr)
+			}
+			logx.Logf(slog.LevelError, "worker: cache read %s FAILED (%s): %v", spec.req.Key, spec.req.DiskPath, statErr)
+			if spec.fail != nil {
+				return spec.fail(statErr.Error())
+			}
+			return statErr
+		}
+		if !info.Exists {
+			msg := fmt.Sprintf("staged object missing from cache (%s)", spec.req.DiskPath)
+			logx.Logf(slog.LevelError, "worker: cache read %s FAILED (%s): %s", spec.req.Key, spec.req.DiskPath, msg)
+			if spec.missingFatal {
+				return errors.New(msg)
+			}
+			if spec.fail != nil {
+				return spec.fail(msg)
+			}
+			return errors.New(msg)
+		}
+	}
+
 	for try := 0; try < 8; try++ {
-		tp, err := catalog.PickTape(db, cfg.Pool, req.Size, cfg.TapeFullFloorPct)
+		tp, err := spec.pickTape(exclude)
 		if err != nil {
 			if errors.Is(err, catalog.ErrNotFound) {
 				return errArchiveWaiting
 			}
-			return catalog.FailArchive(db, req.ID, err.Error())
+			if spec.fail != nil {
+				return spec.fail(err.Error())
+			}
+			return err
 		}
-		if err := target.MountForWrite(tp.Barcode, archiveLogLabel(req), batch.Flush); err != nil {
+		if err := target.MountForWrite(tp.Barcode, spec.label, batch.Flush); err != nil {
 			if errors.Is(err, tape.ErrBarrierFailed) {
 				batch.Abort()
 				target.Release()
 				return err
 			}
 			target.Release()
-			if fer := catalog.FailArchive(db, req.ID, err.Error()); fer != nil {
-				return fer
+			if errors.Is(err, tape.ErrWriteProtected) {
+				return fmt.Errorf("%w: %v", errArchiveWaiting, err)
 			}
-			return nil
-		}
-		if err := catalog.SetArchiveAssigned(db, req.ID, tp.ID); err != nil {
+			if spec.fail != nil {
+				if fer := spec.fail(err.Error()); fer != nil {
+					return fer
+				}
+				return nil
+			}
 			return err
 		}
-		logx.Logf(slog.LevelInfo, "worker: archiving %s (%d bytes) on tape %s", archiveLogLabel(req), req.Size, tp.Barcode)
+		if spec.assign != nil {
+			if err := spec.assign(tp.ID); err != nil {
+				return err
+			}
+		}
+		logx.Logf(slog.LevelInfo, "worker: archiving %s (%d bytes) on tape %s", spec.label, spec.req.Size, tp.Barcode)
 		var physical int64
 		var werr error
-		src, cerr := cfg.CacheForLocator(req.DiskPath).Get(context.Background(), req.DiskPath)
+		src, cerr := cacheBackend.Get(context.Background(), spec.req.DiskPath)
 		if cerr != nil {
-			logx.Logf(slog.LevelError, "worker: cache read %s FAILED (%s): %v", req.Key, req.DiskPath, cerr)
+			logx.Logf(slog.LevelError, "worker: cache read %s FAILED (%s): %v", spec.req.Key, spec.req.DiskPath, cerr)
 			werr = cerr
 		} else {
-			logx.Logf(slog.LevelDebug, "worker: writing %s to tape %s", archiveLogLabel(req), tp.Barcode)
-			physical, werr = sess.Write(src)
+			logx.Logf(slog.LevelDebug, "worker: writing %s to tape %s", spec.label, tp.Barcode)
+			h := sha256.New()
+			physical, werr = target.Sess.Write(io.TeeReader(src, h))
 			if cerr := src.Close(); cerr != nil {
-				logx.Logf(slog.LevelWarn, "worker: cache read close FAILED for %s: %v", req.Key, cerr)
+				logx.Logf(slog.LevelWarn, "worker: cache read close FAILED for %s: %v", spec.req.Key, cerr)
+			}
+			if werr == nil && spec.expectedSHA256 != "" {
+				if got := hex.EncodeToString(h.Sum(nil)); got != spec.expectedSHA256 {
+					werr = fmt.Errorf("spill bytes hash %s, expected %s — spill copy decayed", got, spec.expectedSHA256)
+				}
 			}
 		}
 		if werr == tape.ErrTapeFull {
@@ -83,10 +163,12 @@ func archiveOne(db *sql.DB, cfg config.Config, ch tape.Changer, req *catalog.Arc
 			if err := catalog.MarkTapeFull(db, tp.ID); err != nil {
 				return err
 			}
-			if err := catalog.SetArchivePending(db, req.ID); err != nil {
-				return err
+			if spec.requeue != nil {
+				if err := spec.requeue(); err != nil {
+					return err
+				}
 			}
-			logx.Logf(slog.LevelWarn, "worker: %s hit EOM mid-%s — tape full, retrying elsewhere", tp.Barcode, req.Key)
+			logx.Logf(slog.LevelWarn, "worker: %s hit EOM mid-%s — tape full, retrying elsewhere", tp.Barcode, spec.req.Key)
 			continue
 		}
 		if werr != nil {
@@ -96,20 +178,41 @@ func archiveOne(db *sql.DB, cfg config.Config, ch tape.Changer, req *catalog.Arc
 				return ferr
 			}
 			target.Release()
-			if fer := catalog.FailArchive(db, req.ID, werr.Error()); fer != nil {
-				return fer
+			if cache.IsTransient(werr) {
+				if spec.requeue != nil {
+					if serr := spec.requeue(); serr != nil {
+						return serr
+					}
+				}
+				return fmt.Errorf("%w: cache read interrupted: %v", errArchiveWaiting, werr)
 			}
-			return nil
+			if spec.fail != nil {
+				if fer := spec.fail(werr.Error()); fer != nil {
+					return fer
+				}
+				return nil
+			}
+			return werr
 		}
-		batch.Add(pendingArchive{req: *req, tape: tp, physical: physical})
+		batch.Add(pendingArchive{
+			req:      spec.req,
+			tape:     tp,
+			physical: physical,
+			finalize: spec.finalize,
+			abort:    spec.abort,
+		})
 		logx.Logf(slog.LevelInfo, "worker: tape %s: wrote %s at physical %d (%d bytes; awaiting flush)",
-			tp.Barcode, archiveLogLabel(req), physical, req.Size)
+			tp.Barcode, spec.label, physical, spec.req.Size)
 		if ownBatch {
 			return batch.Flush()
 		}
 		return nil
 	}
-	return catalog.FailArchive(db, req.ID, "ran out of tapes that could fit the object"+partSuffix(req.PartNumber))
+	msg := "ran out of tapes that could fit the object" + partSuffix(spec.req.PartNumber)
+	if spec.fail != nil {
+		return spec.fail(msg)
+	}
+	return errors.New(msg)
 }
 
 func finalizeArchive(db *sql.DB, cfg config.Config, p pendingArchive) error {

@@ -17,11 +17,13 @@ type pendingArchive struct {
 	req      catalog.ArchiveReq
 	tape     *catalog.Tape
 	physical int64
+	finalize func(tp *catalog.Tape, physical int64) error
+	abort    func() error
 }
 
 // archiveBatch is the archive flavor of tape.WriteBatch: pending
-// archive requests, finalized by finalizeArchive, aborted back to the
-// pending queue.
+// archive/repack writes, finalized post-barrier, aborted back to
+// their durable queue state.
 type archiveBatch struct {
 	tape.WriteBatch[pendingArchive]
 }
@@ -43,9 +45,15 @@ func newArchiveBatch(db *sql.DB, cfg config.Config, sess *tape.WriteSession) *ar
 		return nil
 	}
 	b.FinalizeFn = func(p pendingArchive) error {
+		if p.finalize != nil {
+			return p.finalize(p.tape, p.physical)
+		}
 		return finalizeArchive(db, cfg, p)
 	}
 	b.AbortFn = func(p pendingArchive) error {
+		if p.abort != nil {
+			return p.abort()
+		}
 		return catalog.SetArchivePending(db, p.req.ID)
 	}
 	return b

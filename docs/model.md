@@ -174,12 +174,19 @@ move together: `tape mv` refuses a set that would split one, naming
 the objects. It also refuses a tape with an archive being written to
 it or a restore reading from it.
 
-### Reuse a retired tape
+### Reuse a retired tape (or run a full repack)
 
-Repack moves the live files off a mostly-dead tape and marks it
-`retired`. To put the cartridge back in service:
+Repack moves the live files off a mostly-dead tape through `REPACK_CACHE`
+(using the `repack_files` journal for crash resume) and marks it `retired`
+(or quick-erases and self-reuses it when run via `tapeberg tape repack`
+without `--no-destroy`, or when `REPACK_AUTO_REUSE=true`). To inspect or
+run the steps manually:
 
 ```sh
+tapeberg tape reprieve TB0007L5          # exclude from PickTape
+tapeberg tape repack TB0007L5 --dry-run  # plan targets without writing
+tapeberg tape repack TB0007L5            # drain -> re-archive -> verify -> quick-erase + reuse
+tapeberg tape safe-to-destroy TB0007L5   # verify 0 live files / 0 in-flight refs
 mt -f /dev/tape/by-id/scsi-<serial>-nst erase   # recommended; hours on LTO-5
 tapeberg tape reuse TB0007L5
 ```

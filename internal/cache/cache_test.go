@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -255,5 +256,51 @@ func TestDeleteLogged(t *testing.T) {
 	})
 	if out != "" {
 		t.Fatalf("routine cache delete should not log at INFO:\n%s", out)
+	}
+}
+
+func TestFileCachePutKeyOverwritesAndPrunesDirs(t *testing.T) {
+	root := t.TempDir()
+	c := NewFile(root, 0)
+	ctx := context.Background()
+
+	obj1, err := c.PutKey(ctx, "repack/TB0001L5/42", strings.NewReader("first"))
+	if err != nil {
+		t.Fatalf("PutKey 1: %v", err)
+	}
+	obj2, err := c.PutKey(ctx, "repack/TB0001L5/42", strings.NewReader("second"))
+	if err != nil {
+		t.Fatalf("PutKey 2: %v", err)
+	}
+	if obj1.Locator != obj2.Locator {
+		t.Fatalf("deterministic locator changed: %q vs %q", obj1.Locator, obj2.Locator)
+	}
+	b, err := os.ReadFile(obj2.Locator)
+	if err != nil || string(b) != "second" {
+		t.Fatalf("content = %q, err=%v", b, err)
+	}
+	if _, err := c.PutKey(ctx, "../escape", strings.NewReader("bad")); err == nil {
+		t.Fatal("path traversal key must be rejected")
+	}
+	if err := c.Delete(ctx, obj2.Locator); err != nil {
+		t.Fatalf("Delete: %v", err)
+	}
+	if entries, err := os.ReadDir(root); err != nil || len(entries) != 0 {
+		t.Fatalf("empty parent dirs not pruned: entries=%v err=%v", entries, err)
+	}
+}
+
+func TestIsTransient(t *testing.T) {
+	if IsTransient(nil) {
+		t.Fatal("nil must not be transient")
+	}
+	if IsTransient(os.ErrNotExist) {
+		t.Fatal("ErrNotExist must not be transient")
+	}
+	if !IsTransient(syscall.ECONNREFUSED) {
+		t.Fatal("ECONNREFUSED must be transient")
+	}
+	if !IsTransient(context.DeadlineExceeded) {
+		t.Fatal("DeadlineExceeded must be transient")
 	}
 }

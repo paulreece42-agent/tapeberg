@@ -35,6 +35,25 @@ const Chunk = 256 * 1024
 // ErrTapeFull marks a write that hit end-of-media.
 var ErrTapeFull = errors.New("tape full (EOM)")
 
+// ErrWriteProtected marks a tape whose physical write-protect tab is set.
+var ErrWriteProtected = errors.New("tape is write-protected (WR_PROT)")
+
+var (
+	mtStatusOp   = func(dev string) (string, error) {
+		out, err := exec.Command("mt", "-f", dev, "status").CombinedOutput()
+		return string(out), err
+	}
+	quickEraseOp = func(dev string) error {
+		if err := MtRetry(dev, 5, "rewind"); err != nil {
+			return err
+		}
+		if err := Mt(dev, "erase", "0"); err != nil {
+			return err
+		}
+		return MtRetry(dev, 5, "rewind")
+	}
+)
+
 // Durs renders an operation duration for logs: sub-second ops as
 // "0.2s", longer ones with minutes spelled out ("1m32.4s").
 func Durs(d time.Duration) string {
@@ -77,11 +96,10 @@ func MtRetry(dev string, tries int, args ...string) error {
 // numbers the file the head is positioned IN (0-based); -1 means before
 // the first file (blank tape / BOT).
 func FileNumber(dev string) (int64, error) {
-	out, err := exec.Command("mt", "-f", dev, "status").CombinedOutput()
+	s, err := mtStatusOp(dev)
 	if err != nil {
-		return 0, fmt.Errorf("mt status: %v: %s", err, strings.TrimSpace(string(out)))
+		return 0, fmt.Errorf("mt status: %v: %s", err, strings.TrimSpace(s))
 	}
-	s := string(out)
 	i := strings.Index(s, "File number=")
 	if i < 0 {
 		return 0, fmt.Errorf("mt status: no File number in %q", strings.TrimSpace(s))
@@ -95,6 +113,48 @@ func FileNumber(dev string) (int64, error) {
 		return 0, fmt.Errorf("mt status: bad File number %q", rest)
 	}
 	return n, nil
+}
+
+// IsWriteProtected probes `mt status` for the WR_PROT flag. If `mt status`
+// fails (e.g., no medium or non-st test path), it returns (false, err)
+// rather than guessing.
+func IsWriteProtected(dev string) (bool, error) {
+	s, err := mtStatusOp(dev)
+	if err != nil {
+		return false, fmt.Errorf("mt status: %w: %s", err, strings.TrimSpace(s))
+	}
+	for _, tok := range strings.Fields(s) {
+		if strings.Trim(tok, ",()") == "WR_PROT" {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+// CheckWritableTape checks `mt status` when available and returns
+// ErrWriteProtected if the loaded tape has WR_PROT set. Errors from
+// probing a non-st device are ignored so writes fall back to normal I/O.
+func CheckWritableTape(dev, bc string) error {
+	wp, err := IsWriteProtected(dev)
+	if err == nil && wp {
+		return fmt.Errorf("tape %s: %w — flip the write-protect tab off", bc, ErrWriteProtected)
+	}
+	return nil
+}
+
+// QuickErase rewinds and performs a short/quick erase (`mt erase 0`) on
+// the loaded cartridge, returning ErrWriteProtected if WR_PROT is set.
+func QuickErase(dev, bc string) error {
+	if err := CheckWritableTape(dev, bc); err != nil {
+		return err
+	}
+	start := time.Now()
+	logx.Logf(slog.LevelInfo, "tape %s: quick-erasing on %s", bc, dev)
+	if err := quickEraseOp(dev); err != nil {
+		return fmt.Errorf("quick-erase %s: %w", bc, err)
+	}
+	logx.Logf(slog.LevelInfo, "tape %s: quick-erase complete in %s", bc, Durs(time.Since(start)))
+	return nil
 }
 
 // WriteFile writes src to the tape at EOD and appends one filemark.
