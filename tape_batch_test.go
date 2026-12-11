@@ -9,7 +9,7 @@ import (
 
 func TestArchiveBatchFlushPrecedesFinalize(t *testing.T) {
 	var events []string
-	b := &archiveBatch{
+	b := &archiveBatch{writeBatch: writeBatch[pendingArchive]{
 		pending: []pendingArchive{
 			{req: ArchiveReq{ID: 1, Size: 10}, physical: 7},
 			{req: ArchiveReq{ID: 2, Size: 20}, physical: 8},
@@ -24,7 +24,7 @@ func TestArchiveBatchFlushPrecedesFinalize(t *testing.T) {
 			return nil
 		},
 		abortFn: func(pendingArchive) error { return nil },
-	}
+	}}
 	if err := b.flush(); err != nil {
 		t.Fatalf("flush: %v", err)
 	}
@@ -40,7 +40,7 @@ func TestArchiveBatchFlushPrecedesFinalize(t *testing.T) {
 func TestArchiveBatchFlushErrorLeavesBatchUncommitted(t *testing.T) {
 	boom := errors.New("flush failed")
 	finalized := 0
-	b := &archiveBatch{
+	b := &archiveBatch{writeBatch: writeBatch[pendingArchive]{
 		pending: []pendingArchive{{req: ArchiveReq{ID: 1}, physical: 3}},
 		bytes:   10,
 		flushFn: func() error { return boom },
@@ -49,7 +49,7 @@ func TestArchiveBatchFlushErrorLeavesBatchUncommitted(t *testing.T) {
 			return nil
 		},
 		abortFn: func(pendingArchive) error { return nil },
-	}
+	}}
 	if err := b.flush(); !errors.Is(err, boom) {
 		t.Fatalf("flush error = %v, want %v", err, boom)
 	}
@@ -64,6 +64,7 @@ func TestArchiveBatchFlushErrorLeavesBatchUncommitted(t *testing.T) {
 func TestArchiveBatchDue(t *testing.T) {
 	byFiles := Config{TapeFlushFiles: 2, TapeFlushBytes: 1_000_000}
 	b := &archiveBatch{}
+	b.sizeOf = func(p pendingArchive) int64 { return p.req.Size }
 	b.add(pendingArchive{req: ArchiveReq{Size: 40}})
 	if b.due(byFiles) {
 		t.Fatal("one file / 40 bytes should not flush a 2-file batch")
@@ -75,6 +76,7 @@ func TestArchiveBatchDue(t *testing.T) {
 
 	byBytes := Config{TapeFlushFiles: 100, TapeFlushBytes: 100}
 	b = &archiveBatch{}
+	b.sizeOf = func(p pendingArchive) int64 { return p.req.Size }
 	b.add(pendingArchive{req: ArchiveReq{Size: 40}})
 	if b.due(byBytes) {
 		t.Fatal("40 bytes should not flush a 100-byte batch")
@@ -87,7 +89,7 @@ func TestArchiveBatchDue(t *testing.T) {
 
 func TestArchiveBatchAbortRequeuesPending(t *testing.T) {
 	var requeued []int64
-	b := &archiveBatch{
+	b := &archiveBatch{writeBatch: writeBatch[pendingArchive]{
 		pending: []pendingArchive{
 			{req: ArchiveReq{ID: 11}},
 			{req: ArchiveReq{ID: 12}},
@@ -97,7 +99,7 @@ func TestArchiveBatchAbortRequeuesPending(t *testing.T) {
 			requeued = append(requeued, p.req.ID)
 			return nil
 		},
-	}
+	}}
 	b.abort()
 	if !reflect.DeepEqual(requeued, []int64{11, 12}) {
 		t.Fatalf("requeued = %v, want [11 12]", requeued)
