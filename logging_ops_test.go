@@ -19,7 +19,7 @@ func captureLogOutput(level slog.Level, fn func()) string {
 }
 
 func TestArchiveBatchFlushLogsProgress(t *testing.T) {
-	b := &archiveBatch{
+	b := &archiveBatch{writeBatch: writeBatch[pendingArchive]{
 		pending: []pendingArchive{
 			{req: ArchiveReq{ID: 1, Size: 10}},
 			{req: ArchiveReq{ID: 2, Size: 20}},
@@ -27,7 +27,7 @@ func TestArchiveBatchFlushLogsProgress(t *testing.T) {
 		bytes:      30,
 		flushFn:    func() error { return nil },
 		finalizeFn: func(pendingArchive) error { return nil },
-	}
+	}}
 	out := captureLogOutput(slog.LevelInfo, func() {
 		if err := b.flush(); err != nil {
 			t.Fatalf("flush: %v", err)
@@ -41,11 +41,11 @@ func TestArchiveBatchFlushLogsProgress(t *testing.T) {
 }
 
 func TestArchiveBatchFlushLogsFailure(t *testing.T) {
-	b := &archiveBatch{
+	b := &archiveBatch{writeBatch: writeBatch[pendingArchive]{
 		pending: []pendingArchive{{req: ArchiveReq{ID: 1, Size: 10}}},
 		bytes:   10,
 		flushFn: func() error { return errors.New("EIO") },
-	}
+	}}
 	out := captureLogOutput(slog.LevelInfo, func() {
 		if err := b.flush(); err == nil {
 			t.Fatal("flush should fail")
@@ -57,12 +57,12 @@ func TestArchiveBatchFlushLogsFailure(t *testing.T) {
 }
 
 func TestArchiveBatchAbortLogsRequeueFailure(t *testing.T) {
-	b := &archiveBatch{
+	b := &archiveBatch{writeBatch: writeBatch[pendingArchive]{
 		pending: []pendingArchive{{req: ArchiveReq{ID: 7}}},
 		abortFn: func(pendingArchive) error { return errors.New("db down") },
-	}
+	}}
 	out := captureLogOutput(slog.LevelInfo, func() { b.abort() })
-	if !strings.Contains(out, "requeue FAILED") || !strings.Contains(out, "db down") {
+	if !strings.Contains(out, "batch abort FAILED") || !strings.Contains(out, "db down") {
 		t.Fatalf("requeue failure was silent:\n%s", out)
 	}
 }

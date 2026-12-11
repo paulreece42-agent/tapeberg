@@ -230,82 +230,88 @@ func stageOneFile(cfg Config, cache Cache, src RepackTape, f LiveTapeFile, cur *
 	return put.co.Locator, sha, nil
 }
 
-// writeStagedToTapes streams the staged files from the buffer onto
-// target tapes and moves their placement rows. It uses the same
-// tapeWriteSession + CTA-style flush batching as the normal archive
-// path (issue #131): the device opens once per target tape, each file
-// gets an immediate filemark, and one MTWEOF 0 barrier per
-// TapeFlushFiles/TapeFlushBytes batch makes everything durable — then
-// and only then are placement rows moved and staged buffer entries
-// deleted. The old per-file open/position/close cycle shoeshined the
-// drive on every file (visible on a 1,900-file repack as hours of
-// back-and-forth between files).
-func writeStagedToTapes(db *sql.DB, cfg Config, ch Changer, cache Cache, src RepackTape, staged []stagedRepackFile, candIDs []int64) error {
-	sess := &tapeWriteSession{}
-	defer sess.abort() // no-op once closed; error paths close explicitly
-	flushFiles, flushBytes := cfg.flushLimits()
-	lastLoaded := src.Barcode // the drive holds the source after the drain
-	every := progressEvery(len(staged))
-	written := int64(0)
+// repackPlacement is one staged file the session accepted: durable
+// only after the batch's next flush barrier, catalogued only after
+// that (placement row moved to the new tape, staged buffer copy freed).
+type repackPlacement struct {
+	f        LiveTapeFile
+	tape     *Tape
+	locator  string
+	physical int64
+}
 
-	// pendingStaged is a file written to the CURRENT tape whose bytes
-	// are behind an immediate filemark: durable only after the next
-	// flush barrier, catalogued only after that.
-	type pendingStaged struct {
-		f        LiveTapeFile
-		tape     *Tape
-		sf       stagedRepackFile
-		physical int64
-	}
-	var pending []pendingStaged
-	var pendingBytes int64
-
-	flushBatch := func() error {
-		if len(pending) == 0 {
-			return nil
-		}
+func newRepackBatch(db *sql.DB, cache Cache, sess *tapeWriteSession) *writeBatch[repackPlacement] {
+	b := &writeBatch[repackPlacement]{}
+	b.sizeOf = func(p repackPlacement) int64 { return p.f.Size }
+	b.flushFn = func() error {
+		dirty := sess.dirty
 		if err := sess.flush(); err != nil {
 			return err
 		}
-		// Barrier passed: the bytes are on media. Now move the rows
-		// (archive_id must be assigned here, after the flush, so each
-		// row sees the previous one — the old per-file path assigned
-		// before the write, which only worked because rows moved
-		// immediately) and free the buffer copies.
-		for _, p := range pending {
-			archiveID, err := nextArchiveID(db, p.tape.ID)
-			if err != nil {
-				return err
-			}
-			if err := moveTapeFile(db, p.f.TapeFileID, p.tape.ID, p.f.ObjectID, p.f.PartNumber, p.f.ShardNumber, archiveID, p.physical, p.f.Size); err != nil {
-				return err
-			}
-			if err := addTapeWritten(db, p.tape.ID, p.f.Size); err != nil {
-				return err
-			}
-			if err := cache.Delete(context.Background(), p.sf.locator); err != nil {
-				logf(slog.LevelWarn, "worker: repack — buffer delete %s FAILED: %v", p.sf.locator, err)
-			}
+		if dirty {
+			logf(slog.LevelInfo, "worker: %s: flushed %d repack file(s) (%d bytes)", sess.barcode, len(b.pending), b.bytes)
 		}
-		pending = pending[:0]
-		pendingBytes = 0
 		return nil
 	}
+	b.finalizeFn = func(p repackPlacement) error {
+		// The barrier has passed: the bytes are on media. archive_id
+		// is assigned HERE, after the flush, so each row sees the
+		// previous one — the pre-batching path assigned before the
+		// write, which only worked because rows moved immediately.
+		archiveID, err := nextArchiveID(db, p.tape.ID)
+		if err != nil {
+			return err
+		}
+		if err := moveTapeFile(db, p.f.TapeFileID, p.tape.ID, p.f.ObjectID, p.f.PartNumber, p.f.ShardNumber, archiveID, p.physical, p.f.Size); err != nil {
+			return err
+		}
+		if err := addTapeWritten(db, p.tape.ID, p.f.Size); err != nil {
+			return err
+		}
+		if err := cache.Delete(context.Background(), p.locator); err != nil {
+			logf(slog.LevelWarn, "worker: repack — buffer delete %s FAILED: %v", p.locator, err)
+		}
+		return nil
+	}
+	// no abortFn: repack aborts wholesale via deleteStaged in
+	// repackTape, and the source tape remains copy of record.
+	return b
+}
 
+// writeStagedToTapes streams the staged files from the buffer onto
+// target tapes and moves their placement rows. It runs the SAME
+// write machinery as the normal archive path — tapeWriteTarget (one
+// device open per target tape, barrier before any media switch) and
+// writeBatch (immediate filemarks, one MTWEOF 0 barrier per
+// TapeFlushFiles/TapeFlushBytes batch, finalize-after-barrier) — so
+// future write-path optimizations land here for free. The old
+// per-file open/position/close cycle shoeshined the drive on every
+// file (visible on a 1,900-file repack as hours of back-and-forth
+// between files).
+func writeStagedToTapes(db *sql.DB, cfg Config, ch Changer, cache Cache, src RepackTape, staged []stagedRepackFile, candIDs []int64) error {
+	target := &tapeWriteTarget{
+		sess:   &tapeWriteSession{},
+		ch:     ch,
+		drive:  cfg.Drive,
+		loaded: src.Barcode, // the drive holds the source after the drain
+	}
+	defer target.sess.abort() // no-op once closed; error paths close explicitly
+	batch := newRepackBatch(db, cache, target.sess)
+	every := progressEvery(len(staged))
+	written := int64(0)
 	for i, sf := range staged {
 		f := sf.file
-		p, err := repackWriteOne(db, cfg, ch, cache, src.ID, src.Barcode, &f, sf, candIDs, &lastLoaded, sess, flushBatch)
+		p, err := repackWriteOne(db, cfg, cache, src.ID, src.Barcode, &f, sf, candIDs, target, batch)
 		if err != nil {
 			// Salvage what the barrier can still make durable before
 			// the abort; rows for flushed files were already moved.
-			if ferr := flushBatch(); ferr != nil {
+			if ferr := batch.flush(); ferr != nil {
 				logf(slog.LevelWarn, "worker: repack — %s: salvage flush FAILED: %v", src.Barcode, ferr)
 			}
-			sess.close()
+			target.sess.close()
 			return err
 		}
-		pending = append(pending, pendingStaged{f: f, tape: p.tape, sf: sf, physical: p.physical})
-		pendingBytes += f.Size
+		batch.add(repackPlacement{f: f, tape: p.tape, locator: sf.locator, physical: p.physical})
 		written += f.Size
 		logf(slog.LevelDebug, "worker: repack — %s write-out %d/%d: wrote file %d (%s)",
 			src.Barcode, i+1, len(staged), f.PhysicalFile, humanBytes(f.Size))
@@ -313,18 +319,18 @@ func writeStagedToTapes(db *sql.DB, cfg Config, ch Changer, cache Cache, src Rep
 			logf(slog.LevelInfo, "worker: repack — %s write-out %d/%d file(s), %s written",
 				src.Barcode, i+1, len(staged), humanBytes(written))
 		}
-		if len(pending) >= flushFiles || pendingBytes >= flushBytes {
-			if err := flushBatch(); err != nil {
-				sess.close()
+		if batch.due(cfg) {
+			if err := batch.flush(); err != nil {
+				target.sess.close()
 				return err
 			}
 		}
 	}
-	if err := flushBatch(); err != nil {
-		sess.close()
+	if err := batch.flush(); err != nil {
+		target.sess.close()
 		return err
 	}
-	return sess.close()
+	return target.sess.close()
 }
 
 // repackWriteResult is one file the session accepted: the tape it
@@ -335,15 +341,15 @@ type repackWriteResult struct {
 }
 
 // repackWriteOne targets, mounts and writes ONE staged file into the
-// active tape session, flushing first whenever the target tape
-// changes (a session belongs to one tape). Targets exclude the source
-// and every other repack candidate — live bytes must not land on a
-// tape that is itself scheduled for a rewrite. RAIT shards pick
+// active tape session (mountForWrite barrier-flushes and closes a
+// session that belongs to another tape first). Targets exclude the
+// source and every other repack candidate — live bytes must not land
+// on a tape that is itself scheduled for a rewrite. RAIT shards pick
 // targets through pickShardTarget so a repacked shard never lands on
 // a sibling shard's tape. The staged bytes are re-hashed on the way
 // to the drive: a buffer object that decayed between phases aborts
 // the repack before the placement row moves.
-func repackWriteOne(db *sql.DB, cfg Config, ch Changer, cache Cache, srcTape int64, srcBarcode string, f *LiveTapeFile, sf stagedRepackFile, candIDs []int64, lastLoaded *string, sess *tapeWriteSession, flushBatch func() error) (repackWriteResult, error) {
+func repackWriteOne(db *sql.DB, cfg Config, cache Cache, srcTape int64, srcBarcode string, f *LiveTapeFile, sf stagedRepackFile, candIDs []int64, target *tapeWriteTarget, batch *writeBatch[repackPlacement]) (repackWriteResult, error) {
 	exclude := append([]int64{srcTape}, candIDs...)
 	for try := 0; try < 8; try++ {
 		var tape *Tape
@@ -356,25 +362,8 @@ func repackWriteOne(db *sql.DB, cfg Config, ch Changer, cache Cache, srcTape int
 		if err != nil {
 			return repackWriteResult{}, err
 		}
-		// A session belongs to one tape: barrier + close before the
-		// changer switches media; Load() itself is idempotent, so a
-		// same-tape next file does not need a load.
-		if sess.active() && sess.barcode != tape.Barcode {
-			flushBatch()
-			if err := sess.close(); err != nil {
-				return repackWriteResult{}, err
-			}
-		}
-		if !sess.active() {
-			if tape.Barcode != *lastLoaded {
-				if err := ch.Load(tape.Barcode); err != nil {
-					return repackWriteResult{}, err
-				}
-				*lastLoaded = tape.Barcode
-			}
-			if err := sess.start(cfg.Drive, tape.Barcode); err != nil {
-				return repackWriteResult{}, err
-			}
+		if err := target.mountForWrite(tape.Barcode, "", batch.flush); err != nil {
+			return repackWriteResult{}, err
 		}
 		logf(slog.LevelInfo, "worker: repack — %s file %d → tape %s", srcBarcode, f.PhysicalFile, tape.Barcode)
 		rc, err := cache.Get(context.Background(), sf.locator)
@@ -382,7 +371,7 @@ func repackWriteOne(db *sql.DB, cfg Config, ch Changer, cache Cache, srcTape int
 			return repackWriteResult{}, err
 		}
 		h := sha256.New()
-		physical, werr := sess.write(io.TeeReader(rc, h))
+		physical, werr := target.sess.write(io.TeeReader(rc, h))
 		rc.Close()
 		if werr == ErrTapeFull {
 			// Salvage files already written to this tape: barrier,
@@ -390,8 +379,10 @@ func repackWriteOne(db *sql.DB, cfg Config, ch Changer, cache Cache, srcTape int
 			// file has no filemark and the tape is marked full, so the
 			// interrupted write is overwritten by nothing and the tape
 			// is never written again.
-			flushBatch()
-			sess.close()
+			if ferr := batch.flush(); ferr != nil {
+				return repackWriteResult{}, ferr
+			}
+			target.sess.close()
 			if err := markTapeFull(db, tape.ID); err != nil {
 				return repackWriteResult{}, err
 			}

@@ -162,9 +162,9 @@ func uploadSweep(db *sql.DB, cfg Config) error {
 // tapes in sequence. On EOM the tape is marked full and the request is
 // re-queued; partial data (no filemark) is overwritten by the next write.
 func drainArchives(db *sql.DB, cfg Config, ch Changer) error {
-	sess := &tapeWriteSession{}
-	defer sess.release(ch)
-	batch := newArchiveBatch(db, cfg, sess)
+	target := &tapeWriteTarget{sess: &tapeWriteSession{}, ch: ch, drive: cfg.Drive}
+	defer target.release()
+	batch := newArchiveBatch(db, cfg, target.sess)
 	defer batch.abort()
 	announced := false
 	for {
@@ -182,7 +182,7 @@ func drainArchives(db *sql.DB, cfg Config, ch Changer) error {
 			logf(slog.LevelInfo, "worker: archive queue: %d request(s) pending in pool %s", len(reqs), cfg.Pool)
 			announced = true
 		}
-		if err := archiveOne(db, cfg, ch, &reqs[0], sess, batch); err != nil {
+		if err := archiveOne(db, cfg, ch, &reqs[0], target, batch); err != nil {
 			if errors.Is(err, errArchiveWaiting) {
 				// The pool is out of tape space: leave everything pending
 				// and end the pass — the retrieves and repack still run.

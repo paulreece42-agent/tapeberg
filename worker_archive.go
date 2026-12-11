@@ -12,10 +12,11 @@ import (
 	"log/slog"
 )
 
-func archiveOne(db *sql.DB, cfg Config, ch Changer, req *ArchiveReq, sess *tapeWriteSession, batch *archiveBatch) error {
-	if sess == nil {
-		sess = &tapeWriteSession{}
+func archiveOne(db *sql.DB, cfg Config, ch Changer, req *ArchiveReq, target *tapeWriteTarget, batch *archiveBatch) error {
+	if target == nil {
+		target = &tapeWriteTarget{sess: &tapeWriteSession{}, ch: ch, drive: cfg.Drive}
 	}
+	sess := target.sess
 	ownBatch := false
 	if batch == nil {
 		batch = newArchiveBatch(db, cfg, sess)
@@ -31,7 +32,7 @@ func archiveOne(db *sql.DB, cfg Config, ch Changer, req *ArchiveReq, sess *tapeW
 		if err := batch.flush(); err != nil {
 			return err
 		}
-		sess.release(ch)
+		target.release()
 		return ecArchive(db, cfg, ch, req, ec)
 	}
 	for try := 0; try < 8; try++ {
@@ -44,42 +45,23 @@ func archiveOne(db *sql.DB, cfg Config, ch Changer, req *ArchiveReq, sess *tapeW
 			}
 			return failArchive(db, req.ID, err.Error())
 		}
-		// A session belongs to one tape. Flush and close the data fd
-		// before the changer switches media; Load() itself is
-		// idempotent, so a same-tape next file does not need a load.
-		if sess.active() && sess.barcode != tape.Barcode {
-			if err := batch.flush(); err != nil {
+		// Mount the session for this tape: a session on another tape is
+		// barrier-flushed and closed first (Load() itself is idempotent,
+		// so a same-tape next file does not need a load). A barrier
+		// failure requeues the batch (the files are not on media); any
+		// other mount failure fails the request.
+		if err := target.mountForWrite(tape.Barcode, archiveLogLabel(req), batch.flush); err != nil {
+			if errors.Is(err, errBarrierFailed) {
 				batch.abort()
-				sess.release(ch)
+				target.release()
 				return err
 			}
-			if err := sess.close(); err != nil {
-				fer := failArchive(db, req.ID, err.Error())
-				sess.release(ch)
-				if fer != nil {
-					return fer
-				}
-				return nil
+			target.release()
+			fer := failArchive(db, req.ID, err.Error())
+			if fer != nil {
+				return fer
 			}
-		}
-		if !sess.active() {
-			logf(slog.LevelInfo, "worker: loading tape %s for %s", tape.Barcode, archiveLogLabel(req))
-			if err := ch.Load(tape.Barcode); err != nil {
-				fer := failArchive(db, req.ID, fmt.Sprintf("load %s: %v", tape.Barcode, err))
-				sess.release(ch)
-				if fer != nil {
-					return fer
-				}
-				return nil
-			}
-			if err := sess.start(cfg.Drive, tape.Barcode); err != nil {
-				fer := failArchive(db, req.ID, err.Error())
-				sess.release(ch)
-				if fer != nil {
-					return fer
-				}
-				return nil
-			}
+			return nil
 		}
 		if err := setArchiveAssigned(db, req.ID, tape.ID); err != nil {
 			return err
@@ -103,10 +85,10 @@ func archiveOne(db *sql.DB, cfg Config, ch Changer, req *ArchiveReq, sess *tapeW
 			// failed one; their catalog entries are still uncommitted.
 			if ferr := batch.flush(); ferr != nil {
 				batch.abort()
-				sess.release(ch)
+				target.release()
 				return ferr
 			}
-			sess.release(ch)
+			target.release()
 			if err := markTapeFull(db, tape.ID); err != nil {
 				return err
 			}
@@ -121,10 +103,10 @@ func archiveOne(db *sql.DB, cfg Config, ch Changer, req *ArchiveReq, sess *tapeW
 			// barrier fails, abort them back to the pending queue.
 			if ferr := batch.flush(); ferr != nil {
 				batch.abort()
-				sess.release(ch)
+				target.release()
 				return ferr
 			}
-			sess.release(ch)
+			target.release()
 			fer := failArchive(db, req.ID, werr.Error())
 			if fer != nil {
 				return fer
@@ -140,30 +122,6 @@ func archiveOne(db *sql.DB, cfg Config, ch Changer, req *ArchiveReq, sess *tapeW
 		return nil
 	}
 	return failArchive(db, req.ID, "ran out of tapes that could fit the object"+partSuffix(req.PartNumber))
-}
-
-func newArchiveBatch(db *sql.DB, cfg Config, sess *tapeWriteSession) *archiveBatch {
-	b := &archiveBatch{}
-	b.flushFn = func() error {
-		if sess == nil || !sess.active() {
-			return fmt.Errorf("cannot flush archive batch: tape session is not open")
-		}
-		dirty := sess.dirty
-		if err := sess.flush(); err != nil {
-			return err
-		}
-		if dirty {
-			logf(slog.LevelInfo, "worker: %s: flushed %d file(s) (%d bytes)", sess.barcode, len(b.pending), b.bytes)
-		}
-		return nil
-	}
-	b.finalizeFn = func(p pendingArchive) error {
-		return finalizeArchive(db, cfg, p)
-	}
-	b.abortFn = func(p pendingArchive) error {
-		return setArchivePending(db, p.req.ID)
-	}
-	return b
 }
 
 // finalizeArchive performs the catalog/cache half of an archive write.

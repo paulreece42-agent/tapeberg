@@ -212,6 +212,63 @@ func (s *tapeWriteSession) release(ch Changer) {
 	}
 }
 
+// tapeWriteTarget couples a write session to its changer: the
+// mount/switch lifecycle shared by the tape write paths (archive,
+// repack). It owns the invariant that a session belongs to one tape —
+// the in-flight batch is barrier-flushed BEFORE any media switch, so a
+// batch's durability never straddles two tapes.
+type tapeWriteTarget struct {
+	sess   *tapeWriteSession
+	ch     Changer
+	drive  string
+	loaded string // barcode the drive is known to hold ("" = empty/unknown)
+}
+
+// errBarrierFailed marks a flush-barrier failure inside mountForWrite:
+// the pending batch is NOT durable and must not be treated as written.
+// Callers pick their own cleanup (archive requeues, repack aborts).
+var errBarrierFailed = errors.New("flush barrier failed")
+
+// mountForWrite makes the target's session active on barcode. A
+// session belonging to a different tape is barrier-flushed (via
+// batchFlush) and closed first; media is loaded only when the drive
+// does not already hold it — Load is idempotent, so a same-tape next
+// file never reloads, and after release() the tracking resets so the
+// empty drive always triggers a fresh load. label ("" for none) names
+// the work that triggered the load in the operator log.
+func (t *tapeWriteTarget) mountForWrite(barcode, label string, batchFlush func() error) error {
+	if t.sess.active() && t.sess.barcode != barcode {
+		if batchFlush != nil {
+			if err := batchFlush(); err != nil {
+				return fmt.Errorf("%w: %v", errBarrierFailed, err)
+			}
+		}
+		if err := t.sess.close(); err != nil {
+			return err
+		}
+	}
+	if !t.sess.active() {
+		if barcode != t.loaded {
+			if label != "" {
+				logf(slog.LevelInfo, "worker: loading tape %s for %s", barcode, label)
+			}
+			if err := t.ch.Load(barcode); err != nil {
+				return err
+			}
+		}
+		t.loaded = barcode
+		return t.sess.start(t.drive, barcode)
+	}
+	return nil
+}
+
+// release closes the session, unloads the tape and resets mount
+// tracking (the drive is empty afterwards).
+func (t *tapeWriteTarget) release() {
+	t.sess.release(t.ch)
+	t.loaded = ""
+}
+
 func copyToTape(out io.Writer, in io.Reader) error {
 	buf := make([]byte, tapeChunk)
 	for {
