@@ -1,15 +1,36 @@
 # Tapeberg
 
+## Disclaimer
+
 **Hobby-Project; Work in progress; Don't use in prod yet** 
 
+Currently (as of December 2026) I'm making multiple major changes per
+day, testing, finding and squashing bugs - mostly building out the e2e
+test suite. Once it's stable and behaving how I want it to, I'll clean it
+up and lock it into a more enterprise-friendly release cadence
+
 A better, more battle-tested way to do this in production 
-(with open-source tools only) would be to use CERN'S CTA, 
+(with open-source tools only) would be to use CERN's CTA, 
 with dCache, and the dCache-s3 plugin
+
+## Okay what is it, tho?
 
 Personal AWS-Glacier-style cold archive on your own
 LTO tapes. Go + PostgreSQL + cron. Drives an autochanger robot via `mtx`,
 or runs in **manual mode**: it pings you on Telegram/a webhook — "load
 tape TB0003L5" — and waits for `tapeberg ack`.
+
+## why?
+
+CTA + dCache + xrootd + etc etc rocks, but comes with so much a 
+homelabber doesn't need, and a lot of these tools are fairly unknown,
+outside of the physics world. I'm a big fan of the S3-compatible ecosystem,
+and also as a secondary goal, trying to make this compatible with
+Ceph RGW, for lifecycle support
+
+A lot of the inspiration is coming from my years of working with Ceph,
+and also from CTA + CASTOR, for example "year 3 problems" like repacking
+tapes that are now mostly deleted objects
 
 ## Set up
 
