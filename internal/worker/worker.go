@@ -27,32 +27,47 @@ import (
 // fits: the request stays pending for media to be added (issue #40).
 var errArchiveWaiting = errors.New("archives waiting for media")
 
-func Run(cfg config.Config) error {
-	// Single instance per buffer/rig: concurrent workers interleave mt
-	// ops on one drive and race archive claims.
+var errLockBusy = errors.New("worker lock held by another process")
+
+// AcquireWorkerLock takes the exclusive per-workspace lock shared by
+// `tapeberg worker` and `tapeberg tape repack` so two processes never
+// interleave tape operations or race queue claims.
+func AcquireWorkerLock(cfg config.Config) (func(), error) {
 	workspace := cfg.Cache().Workspace()
 	if err := os.MkdirAll(workspace, 0o755); err != nil {
-		logx.Logf(slog.LevelError, "worker: cannot create workspace %s: %v", workspace, err)
-		return err
+		return nil, fmt.Errorf("cannot create workspace %s: %w", workspace, err)
 	}
 	lf, err := os.OpenFile(filepath.Join(workspace, ".worker.lock"), os.O_CREATE|os.O_RDWR, 0o644)
 	if err != nil {
-		logx.Logf(slog.LevelError, "worker: cannot open lock file in %s: %v", workspace, err)
-		return err
+		return nil, fmt.Errorf("cannot open lock file in %s: %w", workspace, err)
 	}
-	defer func() {
+	if err := syscall.Flock(int(lf.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+		_ = lf.Close()
+		if errors.Is(err, syscall.EWOULDBLOCK) {
+			return nil, errLockBusy
+		}
+		return nil, fmt.Errorf("cannot lock %s: %w", workspace, err)
+	}
+	return func() {
 		if err := lf.Close(); err != nil {
 			logx.Logf(slog.LevelDebug, "worker: lock file close failed: %v", err)
 		}
-	}()
-	if err := syscall.Flock(int(lf.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
-		if errors.Is(err, syscall.EWOULDBLOCK) {
+	}, nil
+}
+
+func Run(cfg config.Config) error {
+	// Single instance per buffer/rig: concurrent workers interleave mt
+	// ops on one drive and race archive claims.
+	unlock, err := AcquireWorkerLock(cfg)
+	if err != nil {
+		if errors.Is(err, errLockBusy) {
 			logx.Logf(slog.LevelInfo, "worker: another instance holds the lock; skipping this pass")
 			return nil
 		}
-		logx.Logf(slog.LevelError, "worker: cannot lock %s: %v", workspace, err)
+		logx.Logf(slog.LevelError, "worker: %v", err)
 		return err
 	}
+	defer unlock()
 	logx.Logf(slog.LevelDebug, "worker: pass start (pool %s, cache %s)", cfg.Pool, cfg.Cache().Describe())
 	db, err := catalog.Open(cfg.DBURL)
 	if err != nil {
@@ -159,8 +174,8 @@ func drainArchives(db *sql.DB, cfg config.Config, ch tape.Changer) error {
 				if ferr := batch.Flush(); ferr != nil {
 					return ferr
 				}
-				logx.Logf(slog.LevelWarn, "worker: pool %s: no tape fits — %d archive request(s) wait for media", cfg.Pool, len(reqs))
-				notify.Logged(notify.NewFromEnv(), fmt.Sprintf("📼 tapeberg: pool %s has no tape that fits — %d archive request(s) waiting for media", cfg.Pool, len(reqs)))
+				logx.Logf(slog.LevelWarn, "worker: pool %s: waiting (%v) — %d archive request(s) remain pending", cfg.Pool, err, len(reqs))
+				notify.Logged(notify.NewFromEnv(), fmt.Sprintf("📼 tapeberg: pool %s waiting (%v) — %d archive request(s) pending", cfg.Pool, err, len(reqs)))
 				return nil
 			}
 			return err

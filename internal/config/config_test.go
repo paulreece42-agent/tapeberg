@@ -276,6 +276,32 @@ func TestCacheForLocatorMixedBackends(t *testing.T) {
 	if got := cfg.CacheForLocator("/hdd/restore-4"); got != restoreFile {
 		t.Fatalf("file locator cache = %T, want restore file cache", got)
 	}
+
+	repackS3, err := cache.New(cache.Options{
+		Kind:       "s3",
+		S3Endpoint: "http://127.0.0.1:3900",
+		S3Bucket:   "repack-bucket",
+		S3Prefix:   "spill/",
+		BufferDir:  t.TempDir(),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.RepackCacheStore = repackS3
+	if got := cfg.CacheForLocator("s3://repack-bucket/spill/repack/T1/1"); got != repackS3 {
+		t.Fatalf("repack s3 locator cache = %T %q, want repack s3 cache", got, got.Describe())
+	}
+
+	repackFile := cache.NewFile("/repack-buf", 0)
+	cfg = Config{
+		CacheStore:        generic,
+		UploadCacheStore:  upload,
+		RestoreCacheStore: restoreFile,
+		RepackCacheStore:  repackFile,
+	}
+	if got := cfg.CacheForLocator("/repack-buf/repack/TB0001L5/1"); got != repackFile {
+		t.Fatalf("repack file locator cache = %q, want %q", got.Describe(), repackFile.Describe())
+	}
 }
 
 func TestLoadConfigUploadFileOverridesGenericS3(t *testing.T) {
@@ -384,5 +410,26 @@ func TestBillingConfig(t *testing.T) {
 	t.Setenv("TAPEBERG_BILLING_FLUSH_SECONDS", "0")
 	if _, err := Load(); err == nil {
 		t.Fatal("zero flush interval must be rejected")
+	}
+}
+
+func TestRepackAutoReuseConfig(t *testing.T) {
+	loadCacheTestConfig(t)
+	t.Setenv("TAPEBERG_BUFFER", t.TempDir())
+	t.Setenv("TAPEBERG_REPACK_AUTO_REUSE", "")
+	cfg, err := Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.RepackAutoReuse {
+		t.Fatal("RepackAutoReuse must default to false")
+	}
+	t.Setenv("TAPEBERG_REPACK_AUTO_REUSE", "true")
+	cfg, err = Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !cfg.RepackAutoReuse {
+		t.Fatal("TAPEBERG_REPACK_AUTO_REUSE=true must enable RepackAutoReuse")
 	}
 }

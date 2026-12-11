@@ -56,7 +56,7 @@ func SetObjectEC(db *sql.DB, objectID int64, k, m int) error {
 	return err
 }
 
-func InsertShardTapeFile(db *sql.DB, tapeID, objectID, partNumber, shardNumber, archiveID, physicalFile, size int64) error {
+func InsertShardTapeFile(db DBI, tapeID, objectID, partNumber, shardNumber, archiveID, physicalFile, size int64) error {
 	_, err := db.Exec(`INSERT INTO tape_files
 		(tape_id, object_id, part_number, shard_number, archive_id, physical_file, size_bytes)
 		VALUES ($1, $2, $3, $4, $5, $6, $7)`,
@@ -109,7 +109,7 @@ func PickShardTarget(db *sql.DB, pool string, size int64, exclude []int64, objec
 	}
 	q := `SELECT t.id, t.barcode, t.capacity_bytes, t.written_bytes
 		FROM tapes t JOIN tape_pools p ON p.id = t.pool_id
-		WHERE p.name = $2 AND t.state = 'active' AND NOT t.is_cleaning
+		WHERE p.name = $2 AND t.state = 'active' AND NOT t.is_cleaning AND NOT t.reprieved
 		  AND t.written_bytes + $1 <= t.capacity_bytes
 		  AND ($3::bigint[] IS NULL OR t.id <> ALL($3::bigint[]))
 		  AND t.id NOT IN (

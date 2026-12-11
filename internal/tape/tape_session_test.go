@@ -200,3 +200,42 @@ func TestTapeWriteSessionFlushLogsFailure(t *testing.T) {
 		t.Fatalf("tape flush failure was silent:\n%s", out)
 	}
 }
+
+func TestWriteProtectAndQuickErase(t *testing.T) {
+	oldStatus := mtStatusOp
+	oldErase := quickEraseOp
+	t.Cleanup(func() {
+		mtStatusOp = oldStatus
+		quickEraseOp = oldErase
+	})
+
+	mtStatusOp = func(string) (string, error) {
+		return "File number=0, block number=0, partition=0.\nGeneral status bits on (45010000):\n BOT ONLINE IM_REP_EN WR_PROT\n", nil
+	}
+	erased := false
+	quickEraseOp = func(string) error {
+		erased = true
+		return nil
+	}
+
+	if err := CheckWritableTape("/dev/nst0", "TB0001L5"); !errors.Is(err, ErrWriteProtected) {
+		t.Fatalf("CheckWritableTape = %v, want ErrWriteProtected", err)
+	}
+	if err := QuickErase("/dev/nst0", "TB0001L5"); !errors.Is(err, ErrWriteProtected) || erased {
+		t.Fatalf("QuickErase on WR_PROT = %v, erased=%v", err, erased)
+	}
+	s := &WriteSession{}
+	if err := s.Start("/dev/nst0", "TB0001L5"); !errors.Is(err, ErrWriteProtected) {
+		t.Fatalf("WriteSession.Start on WR_PROT = %v, want ErrWriteProtected", err)
+	}
+
+	mtStatusOp = func(string) (string, error) {
+		return "File number=0, block number=0, partition=0.\nGeneral status bits on (41010000):\n BOT ONLINE IM_REP_EN\n", nil
+	}
+	if err := CheckWritableTape("/dev/nst0", "TB0001L5"); err != nil {
+		t.Fatalf("writable tape failed check: %v", err)
+	}
+	if err := QuickErase("/dev/nst0", "TB0001L5"); err != nil || !erased {
+		t.Fatalf("QuickErase = %v, erased=%v", err, erased)
+	}
+}

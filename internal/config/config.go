@@ -81,6 +81,11 @@ type Config struct {
 	// RepackThreshold is the dead-bytes percentage that makes the
 	// worker rewrite a tape (CTA-style repack). 0 disables.
 	RepackThreshold int
+	// RepackAutoReuse makes the worker's repack pass quick-erase and
+	// reuse the source tape after phase-3 verification (default false:
+	// worker retires the source tape for manual reuse, while
+	// `tapeberg tape repack` self-reuses unless --no-destroy).
+	RepackAutoReuse bool
 	// TapeFullFloorPct: a tape with less than this percent of FREE
 	// capacity counts as "full enough" and PickTape skips it for new
 	// writes (unless nothing else fits — the floor is lifted rather
@@ -193,7 +198,7 @@ func (c Config) CacheForLocator(locator string) cache.Cache {
 	if strings.HasPrefix(locator, "s3://") {
 		bucket, _, err := cache.ParseS3Locator(locator)
 		var fallback cache.Cache
-		for _, cand := range []cache.Cache{c.RestoreCache(), c.UploadCache(), c.Cache()} {
+		for _, cand := range []cache.Cache{c.RestoreCache(), c.UploadCache(), c.RepackCache(), c.Cache()} {
 			if cand == nil || cand.Kind() != "s3" {
 				continue
 			}
@@ -209,10 +214,22 @@ func (c Config) CacheForLocator(locator string) cache.Cache {
 		}
 		return c.Cache()
 	}
-	for _, cand := range []cache.Cache{c.UploadCache(), c.RestoreCache(), c.Cache()} {
-		if cand != nil && cand.Kind() == "file" {
+	cleanLoc := filepath.Clean(locator)
+	var fallback cache.Cache
+	for _, cand := range []cache.Cache{c.UploadCache(), c.RestoreCache(), c.RepackCache(), c.Cache()} {
+		if cand == nil || cand.Kind() != "file" {
+			continue
+		}
+		if fallback == nil {
+			fallback = cand
+		}
+		root := filepath.Clean(cand.Describe())
+		if rel, err := filepath.Rel(root, cleanLoc); err == nil && rel != "." && !strings.HasPrefix(rel, "..") {
 			return cand
 		}
+	}
+	if fallback != nil {
+		return fallback
 	}
 	return c.Cache()
 }
@@ -295,6 +312,9 @@ func Load() (Config, error) {
 		return c, err
 	}
 	if c.UploadBackpressure, err = envBool("TAPEBERG_UPLOAD_BACKPRESSURE", false); err != nil {
+		return c, err
+	}
+	if c.RepackAutoReuse, err = envBool("TAPEBERG_REPACK_AUTO_REUSE", false); err != nil {
 		return c, err
 	}
 	if c.Billing, err = envBool("TAPEBERG_BILLING", true); err != nil {

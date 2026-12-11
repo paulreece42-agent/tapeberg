@@ -135,8 +135,8 @@ func Status(cfg config.Config) error {
 		if err := catalog.PrintStatus(db); err != nil {
 			return err
 		}
-		g, u, r := cfg.Cache(), cfg.UploadCache(), cfg.RestoreCache()
-		if cache.Identity(u) == cache.Identity(g) && cache.Identity(r) == cache.Identity(g) {
+		g, u, r, rp := cfg.Cache(), cfg.UploadCache(), cfg.RestoreCache(), cfg.RepackCache()
+		if cache.Identity(u) == cache.Identity(g) && cache.Identity(r) == cache.Identity(g) && cache.Identity(rp) == cache.Identity(g) {
 			label := "cache"
 			if g.Kind() == "file" {
 				label = "buffer"
@@ -146,6 +146,9 @@ func Status(cfg config.Config) error {
 		}
 		printCacheStatus("upload cache", u, cache.MaxPct(u, cfg.BufferMaxPct))
 		printCacheStatus("restore cache", r, cache.MaxPct(r, cfg.BufferMaxPct))
+		if cache.Identity(rp) != cache.Identity(g) && cache.Identity(rp) != cache.Identity(u) && cache.Identity(rp) != cache.Identity(r) {
+			printCacheStatus("repack cache", rp, cache.MaxPct(rp, cfg.BufferMaxPct))
+		}
 		if cache.Identity(g) != cache.Identity(u) && cache.Identity(g) != cache.Identity(r) {
 			printCacheStatus("cache", g, cache.MaxPct(g, cfg.BufferMaxPct))
 		}

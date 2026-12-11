@@ -1,18 +1,22 @@
 package cli
 
 import (
+	"bufio"
 	"database/sql"
 	"errors"
 	"fmt"
+	"os"
 	"strconv"
 	"strings"
 
 	"github.com/paulreece42/tapeberg/internal/catalog"
 	"github.com/paulreece42/tapeberg/internal/config"
+	"github.com/paulreece42/tapeberg/internal/tape"
+	"github.com/paulreece42/tapeberg/internal/worker"
 )
 
 func Tape(cfg config.Config, args []string) error {
-	const usage = "usage: tapeberg tape ls [--pool P] [--state S] | add <barcode> [capacity] [--pool P] | mv <barcode>... --to <pool> | set-state <barcode> active|full|retired | reuse <barcode> | rm <barcode>... [--force]"
+	const usage = "usage: tapeberg tape ls [--pool P] [--state S] | add <barcode> [capacity] [--pool P] | mv <barcode>... --to <pool> | set-state <barcode> active|full|retired | reprieve <barcode> [--clear] | safe-to-destroy <barcode> | repack <barcode> [--dry-run] [--no-destroy] [--resume] | reuse <barcode> | rm <barcode>... [--force]"
 	if len(args) < 1 {
 		return errors.New(usage)
 	}
@@ -29,6 +33,9 @@ func Tape(cfg config.Config, args []string) error {
 				st := t.State
 				if t.Cleaning {
 					st += " (cleaning)"
+				}
+				if t.Reprieved {
+					st += " (reprieved)"
 				}
 				dead := t.Written - t.LiveBytes
 				if dead < 0 {
@@ -86,6 +93,69 @@ func Tape(cfg config.Config, args []string) error {
 			}
 			fmt.Printf("tape %s is now %s\n", args[1], args[2])
 			return nil
+		case "reprieve":
+			barcode, clearFlag, err := parseTapeReprieveArgs(args[1:])
+			if err != nil {
+				return err
+			}
+			if err := catalog.SetTapeReprieved(db, barcode, !clearFlag); err != nil {
+				return err
+			}
+			if clearFlag {
+				fmt.Printf("tape %s reprieve cleared (eligible for new writes again)\n", barcode)
+			} else {
+				fmt.Printf("tape %s reprieved (excluded from new archive placement)\n", barcode)
+			}
+			return nil
+		case "safe-to-destroy":
+			if len(args) != 2 || strings.HasPrefix(args[1], "--") {
+				return fmt.Errorf("usage: tapeberg tape safe-to-destroy <barcode>")
+			}
+			rep, err := catalog.CheckSafeToDestroy(db, args[1])
+			if err != nil {
+				return err
+			}
+			if rep.Safe() {
+				fmt.Printf("SAFE: %s has 0 live files, 0 in-flight requests, and no unmoved repack files (state=%s)\n",
+					rep.Barcode, rep.State)
+				return nil
+			}
+			fmt.Printf("UNSAFE: %s cannot be destroyed:\n", rep.Barcode)
+			for _, b := range rep.Blockers {
+				fmt.Printf("  - %s\n", b)
+			}
+			return fmt.Errorf("tape %s is not safe to destroy (%d blocker(s))", rep.Barcode, len(rep.Blockers))
+		case "repack":
+			barcode, dryRun, noDestroy, resume, err := parseTapeRepackArgs(args[1:])
+			if err != nil {
+				return err
+			}
+			var ch tape.Changer
+			if !dryRun {
+				ch, err = tape.NewChanger(cfg)
+				if err != nil {
+					return err
+				}
+			}
+			opts := worker.RepackOptions{
+				DryRun:        dryRun,
+				NoDestroy:     noDestroy,
+				Resume:        resume,
+				NotifyHeadsUp: !dryRun,
+				Out:           os.Stdout,
+				ConfirmResume: func(sum catalog.RepackJournalSummary) error {
+					fmt.Printf("in-flight repack found for %s (%d live file(s): %d pending, %d spilled, %d moved, %d verified; last update %s)\n",
+						barcode, sum.Total, sum.Pending, sum.Spilled, sum.Moved, sum.Verified, sum.LatestUpdate.Format("2006-01-02 15:04:05"))
+					fmt.Print("resume this repack? [y/N]: ")
+					line, _ := bufio.NewReader(os.Stdin).ReadString('\n')
+					ans := strings.ToLower(strings.TrimSpace(line))
+					if ans != "y" && ans != "yes" {
+						return fmt.Errorf("aborted (pass --resume to resume directly)")
+					}
+					return nil
+				},
+			}
+			return worker.RepackTapeByBarcode(db, cfg, ch, barcode, opts)
 		case "reuse":
 			if len(args) != 2 {
 				return fmt.Errorf("usage: tapeberg tape reuse <barcode>")
@@ -133,9 +203,53 @@ func Tape(cfg config.Config, args []string) error {
 			}
 			return nil
 		default:
-			return fmt.Errorf("unknown tape subcommand %q (have: ls add mv set-state reuse rm)", args[0])
+			return fmt.Errorf("unknown tape subcommand %q (have: ls add mv set-state reprieve safe-to-destroy repack reuse rm)", args[0])
 		}
 	})
+}
+
+func parseTapeReprieveArgs(args []string) (barcode string, clear bool, err error) {
+	const usage = "usage: tapeberg tape reprieve <barcode> [--clear]"
+	for _, a := range args {
+		switch {
+		case a == "--clear":
+			clear = true
+		case strings.HasPrefix(a, "--"):
+			return "", false, fmt.Errorf("unknown reprieve flag %q (%s)", a, usage)
+		case barcode == "":
+			barcode = a
+		default:
+			return "", false, errors.New(usage)
+		}
+	}
+	if barcode == "" {
+		return "", false, errors.New(usage)
+	}
+	return barcode, clear, nil
+}
+
+func parseTapeRepackArgs(args []string) (barcode string, dryRun, noDestroy, resume bool, err error) {
+	const usage = "usage: tapeberg tape repack <barcode> [--dry-run] [--no-destroy] [--resume]"
+	for _, a := range args {
+		switch {
+		case a == "--dry-run":
+			dryRun = true
+		case a == "--no-destroy":
+			noDestroy = true
+		case a == "--resume":
+			resume = true
+		case strings.HasPrefix(a, "--"):
+			return "", false, false, false, fmt.Errorf("unknown repack flag %q (%s)", a, usage)
+		case barcode == "":
+			barcode = a
+		default:
+			return "", false, false, false, errors.New(usage)
+		}
+	}
+	if barcode == "" {
+		return "", false, false, false, errors.New(usage)
+	}
+	return barcode, dryRun, noDestroy, resume, nil
 }
 
 func User(cfg config.Config, args []string) error {

@@ -1,4 +1,4 @@
--- Tapeberg catalog schema, generated from db/migrations/ (0001 … 0016_usage_accounting.sql — update when they change).
+-- Tapeberg catalog schema, generated from db/migrations/ (0001 … 0017_repack_journal.sql — update when they change).
 --
 -- db/migrations/ remains the canonical history; this file is a
 -- convenience for reading the whole schema, diffing across versions, or
@@ -172,6 +172,51 @@ CREATE SEQUENCE objects_id_seq
 --
 
 ALTER SEQUENCE objects_id_seq OWNED BY objects.id;
+
+
+--
+-- Name: repack_files; Type: TABLE; Schema: -; Owner: -
+--
+
+CREATE TABLE repack_files (
+    id bigint NOT NULL,
+    source_tape_id bigint NOT NULL,
+    tape_file_id bigint NOT NULL,
+    object_id bigint NOT NULL,
+    part_number integer DEFAULT 1 NOT NULL,
+    shard_number integer,
+    physical_file bigint NOT NULL,
+    size_bytes bigint NOT NULL,
+    sha256 text NOT NULL,
+    state text DEFAULT 'pending'::text NOT NULL,
+    spill_locator text,
+    dest_tape_id bigint,
+    dest_archive_id bigint,
+    dest_physical_file bigint,
+    error text,
+    created_at timestamp with time zone DEFAULT now() NOT NULL,
+    updated_at timestamp with time zone DEFAULT now() NOT NULL,
+    CONSTRAINT repack_files_state_check CHECK ((state = ANY (ARRAY['pending'::text, 'spilled'::text, 'moved'::text, 'verified'::text])))
+);
+
+
+--
+-- Name: repack_files_id_seq; Type: SEQUENCE; Schema: -; Owner: -
+--
+
+CREATE SEQUENCE repack_files_id_seq
+    START WITH 1
+    INCREMENT BY 1
+    NO MINVALUE
+    NO MAXVALUE
+    CACHE 1;
+
+
+--
+-- Name: repack_files_id_seq; Type: SEQUENCE OWNED BY; Schema: -; Owner: -
+--
+
+ALTER SEQUENCE repack_files_id_seq OWNED BY repack_files.id;
 
 
 --
@@ -377,6 +422,7 @@ CREATE TABLE tapes (
     created_at timestamp with time zone DEFAULT now() NOT NULL,
     updated_at timestamp with time zone DEFAULT now() NOT NULL,
     last_verified_at timestamp with time zone,
+    reprieved boolean DEFAULT false NOT NULL,
     CONSTRAINT tapes_state_check CHECK ((state = ANY (ARRAY['active'::text, 'full'::text, 'retired'::text, 'lost'::text])))
 );
 
@@ -440,6 +486,13 @@ ALTER TABLE ONLY buckets ALTER COLUMN id SET DEFAULT nextval('buckets_id_seq'::r
 --
 
 ALTER TABLE ONLY objects ALTER COLUMN id SET DEFAULT nextval('objects_id_seq'::regclass);
+
+
+--
+-- Name: repack_files id; Type: DEFAULT; Schema: -; Owner: -
+--
+
+ALTER TABLE ONLY repack_files ALTER COLUMN id SET DEFAULT nextval('repack_files_id_seq'::regclass);
 
 
 --
@@ -530,6 +583,22 @@ ALTER TABLE ONLY object_shards
 
 ALTER TABLE ONLY objects
     ADD CONSTRAINT objects_pkey PRIMARY KEY (id);
+
+
+--
+-- Name: repack_files repack_files_pkey; Type: CONSTRAINT; Schema: -; Owner: -
+--
+
+ALTER TABLE ONLY repack_files
+    ADD CONSTRAINT repack_files_pkey PRIMARY KEY (id);
+
+
+--
+-- Name: repack_files repack_files_source_tape_id_tape_file_id_key; Type: CONSTRAINT; Schema: -; Owner: -
+--
+
+ALTER TABLE ONLY repack_files
+    ADD CONSTRAINT repack_files_source_tape_id_tape_file_id_key UNIQUE (source_tape_id, tape_file_id);
 
 
 --
@@ -701,6 +770,13 @@ CREATE INDEX objects_upload_key_idx ON objects USING btree (bucket_id, upload_ke
 
 
 --
+-- Name: repack_files_source_state_idx; Type: INDEX; Schema: -; Owner: -
+--
+
+CREATE INDEX repack_files_source_state_idx ON repack_files USING btree (source_tape_id, state);
+
+
+--
 -- Name: retrieve_requests_expiry_idx; Type: INDEX; Schema: -; Owner: -
 --
 
@@ -838,6 +914,30 @@ ALTER TABLE ONLY objects
 
 ALTER TABLE ONLY objects
     ADD CONSTRAINT objects_owner_id_fkey FOREIGN KEY (owner_id) REFERENCES s3_users(id) ON DELETE SET NULL;
+
+
+--
+-- Name: repack_files repack_files_dest_tape_id_fkey; Type: FK CONSTRAINT; Schema: -; Owner: -
+--
+
+ALTER TABLE ONLY repack_files
+    ADD CONSTRAINT repack_files_dest_tape_id_fkey FOREIGN KEY (dest_tape_id) REFERENCES tapes(id);
+
+
+--
+-- Name: repack_files repack_files_object_id_fkey; Type: FK CONSTRAINT; Schema: -; Owner: -
+--
+
+ALTER TABLE ONLY repack_files
+    ADD CONSTRAINT repack_files_object_id_fkey FOREIGN KEY (object_id) REFERENCES objects(id);
+
+
+--
+-- Name: repack_files repack_files_source_tape_id_fkey; Type: FK CONSTRAINT; Schema: -; Owner: -
+--
+
+ALTER TABLE ONLY repack_files
+    ADD CONSTRAINT repack_files_source_tape_id_fkey FOREIGN KEY (source_tape_id) REFERENCES tapes(id);
 
 
 --

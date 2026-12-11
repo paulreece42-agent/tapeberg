@@ -52,6 +52,7 @@ func Doctor(cfg config.Config, args []string) error {
 		{"cache", cfg.Cache()},
 		{"upload cache", cfg.UploadCache()},
 		{"restore cache", cfg.RestoreCache()},
+		{"repack cache", cfg.RepackCache()},
 	} {
 		key := cache.Identity(cc.cache)
 		if seenCaches[key] {

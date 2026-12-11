@@ -19,7 +19,7 @@ import (
 
 type TapeInfo struct {
 	Barcode, Pool, State   string
-	Cleaning               bool
+	Cleaning, Reprieved    bool
 	CapacityBytes, Written int64
 	LiveFiles              int
 	LiveBytes              int64
@@ -27,7 +27,7 @@ type TapeInfo struct {
 
 func ListTapes(db *sql.DB, pool, state string) ([]TapeInfo, error) {
 	rows, err := db.Query(`
-		SELECT t.barcode, p.name, t.state, t.is_cleaning, t.capacity_bytes, t.written_bytes,
+		SELECT t.barcode, p.name, t.state, t.is_cleaning, t.reprieved, t.capacity_bytes, t.written_bytes,
 		       count(tf.id) FILTER (WHERE o.deleted_at IS NULL),
 		       COALESCE(sum(tf.size_bytes) FILTER (WHERE o.deleted_at IS NULL), 0)
 		FROM tapes t
@@ -43,7 +43,7 @@ func ListTapes(db *sql.DB, pool, state string) ([]TapeInfo, error) {
 	var out []TapeInfo
 	for rows.Next() {
 		var t TapeInfo
-		if err := rows.Scan(&t.Barcode, &t.Pool, &t.State, &t.Cleaning, &t.CapacityBytes, &t.Written,
+		if err := rows.Scan(&t.Barcode, &t.Pool, &t.State, &t.Cleaning, &t.Reprieved, &t.CapacityBytes, &t.Written,
 			&t.LiveFiles, &t.LiveBytes); err != nil {
 			return nil, err
 		}
@@ -215,6 +215,120 @@ func SetTapeState(db *sql.DB, barcode, state string) error {
 	})
 }
 
+func SetTapeReprieved(db *sql.DB, barcode string, reprieved bool) error {
+	return WithTx(db, func(tx *sql.Tx) error {
+		var id int64
+		var state string
+		var cur bool
+		err := tx.QueryRow(`SELECT id, state, reprieved FROM tapes WHERE barcode = $1 FOR UPDATE`, barcode).
+			Scan(&id, &state, &cur)
+		if errors.Is(err, sql.ErrNoRows) {
+			return fmt.Errorf("tape %s: %w", barcode, ErrNotFound)
+		}
+		if err != nil {
+			return err
+		}
+		if reprieved && (state == "retired" || state == "lost") {
+			return fmt.Errorf("tape %s is %s; reprieve applies only to active/full tapes", barcode, state)
+		}
+		if cur == reprieved {
+			if reprieved {
+				return fmt.Errorf("tape %s is already reprieved", barcode)
+			}
+			return fmt.Errorf("tape %s is not reprieved", barcode)
+		}
+		_, err = tx.Exec(`UPDATE tapes SET reprieved = $2, updated_at = now() WHERE id = $1`, id, reprieved)
+		return err
+	})
+}
+
+func SetTapeReprievedByID(db *sql.DB, tapeID int64, reprieved bool) error {
+	_, err := db.Exec(`UPDATE tapes SET reprieved = $2, updated_at = now() WHERE id = $1`, tapeID, reprieved)
+	return err
+}
+
+type SafeToDestroyReport struct {
+	TapeID          int64
+	Barcode         string
+	State           string
+	Reprieved       bool
+	LiveFiles       int
+	PendingArchives int
+	ActiveRetrieves int
+	UnmovedRepack   int
+	MissingDest     int
+	Blockers        []string
+}
+
+func (r SafeToDestroyReport) Safe() bool { return len(r.Blockers) == 0 }
+
+func CheckSafeToDestroy(db *sql.DB, barcode string) (SafeToDestroyReport, error) {
+	var rep SafeToDestroyReport
+	err := WithTx(db, func(tx *sql.Tx) error {
+		var err error
+		rep, err = checkSafeToDestroyTx(tx, barcode)
+		return err
+	})
+	return rep, err
+}
+
+func checkSafeToDestroyTx(tx *sql.Tx, barcode string) (SafeToDestroyReport, error) {
+	rep := SafeToDestroyReport{Barcode: barcode}
+	err := tx.QueryRow(`SELECT id, state, reprieved FROM tapes WHERE barcode = $1 FOR UPDATE`, barcode).
+		Scan(&rep.TapeID, &rep.State, &rep.Reprieved)
+	if errors.Is(err, sql.ErrNoRows) {
+		return rep, fmt.Errorf("tape %s: %w", barcode, ErrNotFound)
+	}
+	if err != nil {
+		return rep, err
+	}
+	live, err := tapeLiveFiles(tx, rep.TapeID)
+	if err != nil {
+		return rep, err
+	}
+	rep.LiveFiles = live
+	if live > 0 {
+		rep.Blockers = append(rep.Blockers, fmt.Sprintf("%d live file(s) still placed on %s", live, barcode))
+	}
+	if err := tx.QueryRow(`
+		SELECT (SELECT count(*) FROM archive_requests a
+		         WHERE a.tape_id = $1 AND a.state IN ('pending', 'assigned')),
+		       (SELECT count(*) FROM retrieve_requests r
+		         WHERE r.state IN ('pending', 'waiting_for_media', 'restoring')
+		           AND EXISTS (SELECT 1 FROM tape_files tf WHERE tf.tape_id = $1 AND tf.object_id = r.object_id)),
+		       (SELECT count(*) FROM repack_files rf
+		         JOIN objects o ON o.id = rf.object_id
+		         WHERE rf.source_tape_id = $1 AND o.deleted_at IS NULL
+		           AND rf.state IN ('pending', 'spilled')),
+		       (SELECT count(*) FROM repack_files rf
+		         JOIN objects o ON o.id = rf.object_id
+		         WHERE rf.source_tape_id = $1 AND o.deleted_at IS NULL
+		           AND rf.state IN ('moved', 'verified')
+		           AND NOT EXISTS (
+		             SELECT 1 FROM tape_files tf
+		             WHERE tf.object_id = rf.object_id
+		               AND tf.part_number = rf.part_number
+		               AND tf.shard_number IS NOT DISTINCT FROM rf.shard_number
+		               AND tf.tape_id <> $1
+		           ))`,
+		rep.TapeID).Scan(&rep.PendingArchives, &rep.ActiveRetrieves, &rep.UnmovedRepack, &rep.MissingDest); err != nil {
+		return rep, err
+	}
+	if rep.PendingArchives > 0 {
+		rep.Blockers = append(rep.Blockers, fmt.Sprintf("%d pending/assigned archive request(s) referencing %s", rep.PendingArchives, barcode))
+	}
+	if rep.ActiveRetrieves > 0 {
+		rep.Blockers = append(rep.Blockers, fmt.Sprintf("%d active restore request(s) reading from %s", rep.ActiveRetrieves, barcode))
+	}
+	if rep.UnmovedRepack > 0 {
+		rep.Blockers = append(rep.Blockers, fmt.Sprintf("%d in-flight repack file(s) not yet moved to a new tape", rep.UnmovedRepack))
+	}
+	if rep.MissingDest > 0 {
+		rep.Blockers = append(rep.Blockers, fmt.Sprintf("%d repacked file(s) lack a verified replacement on another tape", rep.MissingDest))
+	}
+	return rep, nil
+}
+
 func RemoveTape(db *sql.DB, barcode string, force bool) (dropped, detached int64, err error) {
 	err = WithTx(db, func(tx *sql.Tx) error {
 		var id int64
@@ -237,6 +351,14 @@ func RemoveTape(db *sql.DB, barcode string, force bool) (dropped, detached int64
 		} else if busy != "" {
 			return fmt.Errorf("tape %s is in use (%s); retry when the worker is done", barcode, busy)
 		}
+		var unmoved int
+		if err := tx.QueryRow(`SELECT count(*) FROM repack_files rf JOIN objects o ON o.id = rf.object_id
+			WHERE rf.source_tape_id = $1 AND o.deleted_at IS NULL AND rf.state IN ('pending', 'spilled')`, id).Scan(&unmoved); err != nil {
+			return err
+		}
+		if unmoved > 0 {
+			return fmt.Errorf("tape %s has %d in-flight repack file(s) not yet moved", barcode, unmoved)
+		}
 		var dead int64
 		if err := tx.QueryRow(`SELECT count(*) FROM tape_files WHERE tape_id = $1`, id).Scan(&dead); err != nil {
 			return err
@@ -255,6 +377,12 @@ func RemoveTape(db *sql.DB, barcode string, force bool) (dropped, detached int64
 			return err
 		}
 		detached, _ = res.RowsAffected()
+		if _, err := tx.Exec(`UPDATE repack_files SET dest_tape_id = NULL WHERE dest_tape_id = $1`, id); err != nil {
+			return err
+		}
+		if _, err := tx.Exec(`DELETE FROM repack_files WHERE source_tape_id = $1`, id); err != nil {
+			return err
+		}
 		res, err = tx.Exec(`DELETE FROM tape_files WHERE tape_id = $1`, id)
 		if err != nil {
 			return err
@@ -280,10 +408,15 @@ func ReuseTape(db *sql.DB, barcode string) (dropped int64, err error) {
 		if state != "retired" {
 			return fmt.Errorf("tape %s is %s, not retired; only retired tapes are reused", barcode, state)
 		}
-		if live, err := tapeLiveFiles(tx, id); err != nil {
+		rep, err := checkSafeToDestroyTx(tx, barcode)
+		if err != nil {
 			return err
-		} else if live > 0 {
-			return fmt.Errorf("tape %s still holds %d live file(s) — refusing to drop their placement", barcode, live)
+		}
+		if !rep.Safe() {
+			return fmt.Errorf("tape %s is not safe to reuse: %s", barcode, strings.Join(rep.Blockers, "; "))
+		}
+		if _, err := tx.Exec(`DELETE FROM repack_files WHERE source_tape_id = $1`, id); err != nil {
+			return err
 		}
 		res, err := tx.Exec(`DELETE FROM tape_files WHERE tape_id = $1`, id)
 		if err != nil {
@@ -293,7 +426,7 @@ func ReuseTape(db *sql.DB, barcode string) (dropped int64, err error) {
 		if err != nil {
 			logx.Logf(slog.LevelWarn, "tape reuse: row count unavailable: %v", err)
 		}
-		_, err = tx.Exec(`UPDATE tapes SET state = 'active', written_bytes = 0, updated_at = now() WHERE id = $1`, id)
+		_, err = tx.Exec(`UPDATE tapes SET state = 'active', written_bytes = 0, reprieved = false, updated_at = now() WHERE id = $1`, id)
 		return err
 	})
 	return dropped, err

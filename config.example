@@ -85,6 +85,21 @@ buffer = /var/lib/tapeberg
 # before the worker repacks it.
 #repack_threshold = 50
 
+# When true, the cron worker's repack pass also quick-erases and
+# self-reuses the source tape after phase-3 verification (default false:
+# worker retires the tape; `tapeberg tape repack <barcode>` self-reuses
+# unless --no-destroy is passed).
+#repack_auto_reuse = false
+
+# Optional repack spill backend overrides (repack_cache = s3 uses an
+# external S3 bucket so full tapes drain without filling local NVMe).
+#repack_cache = s3
+#repack_buffer = /var/lib/tapeberg/repack-work
+#repack_cache_s3_endpoint = http://127.0.0.1:3900
+#repack_cache_s3_bucket = tapeberg-repack
+#repack_cache_s3_key = ...
+#repack_cache_s3_secret = ...
+
 # Multipart uploads neither completed nor aborted after this many days
 # are tombstoned by the worker janitor. 0 disables the sweep.
 #upload_ttl_days = 7
