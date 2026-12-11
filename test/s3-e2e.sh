@@ -915,7 +915,7 @@ $PSQL >/dev/null -c "UPDATE tapes SET written_bytes = written_bytes + 1000000000
   || fail "no-media fixture: inflation failed"
 TAPEBERG_REPACK_THRESHOLD=0 "$BIN" worker > "$WORK/wait-worker.log" 2>&1 \
   || fail "worker must not die when the pool is out of tape space: $(tail -2 "$WORK/wait-worker.log")"
-grep -q 'wait for media' "$WORK/wait-worker.log" || fail "worker did not report the no-media wait"
+grep -q 'remain pending' "$WORK/wait-worker.log" || fail "worker did not report the no-media wait"
 WSTATE=$($PSQL -c "SELECT state FROM archive_requests WHERE object_id=(SELECT id FROM objects WHERE key='s3e2e-wait-obj') ORDER BY id DESC LIMIT 1")
 [ "$WSTATE" = pending ] || fail "no-media archive must stay pending, got '$WSTATE'"
 $PSQL >/dev/null -c "UPDATE tapes SET written_bytes = written_bytes - 100000000000 WHERE pool_id=(SELECT id FROM tape_pools WHERE name='vtl')" \

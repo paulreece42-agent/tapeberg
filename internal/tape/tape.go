@@ -39,7 +39,7 @@ var ErrTapeFull = errors.New("tape full (EOM)")
 var ErrWriteProtected = errors.New("tape is write-protected (WR_PROT)")
 
 var (
-	mtStatusOp   = func(dev string) (string, error) {
+	mtStatusOp = func(dev string) (string, error) {
 		out, err := exec.Command("mt", "-f", dev, "status").CombinedOutput()
 		return string(out), err
 	}
