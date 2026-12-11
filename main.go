@@ -56,6 +56,7 @@ usage:
   tapeberg user <subcommand>         manage S3 users (add/rm/ls/info/suspend/unsuspend; --full-name, --email, --admin)
   tapeberg key <subcommand>         manage S3 keys (add --uid, rm --access-key; users may hold several)
   tapeberg status                    catalog + queue summary
+  tapeberg version                   print version, commit, and dirty flag
   tapeberg verify <bucket> [prefix] [--json] [--all]   report whether objects are durable on tape (exit 1 if any are not)
   tapeberg usage show [--uid U] [--bucket B] [--start-date T] [--end-date T]   RGW-style hourly usage JSON for billing
   tapeberg usage trim [--uid U] [--bucket B] [--start-date T] [--end-date T]   delete selected hourly rollups
@@ -89,6 +90,14 @@ func run(args []string) error {
 			return fmt.Errorf("usage: tapeberg ack <what>")
 		}
 		return cli.RunAck(rest[0])
+	}
+
+	// version does not need the catalog or a drive.
+	if cmd == "version" {
+		if len(rest) != 0 {
+			return fmt.Errorf("usage: tapeberg version")
+		}
+		return cli.PrintVersion(os.Stdout)
 	}
 
 	cfg, err := config.Load()
