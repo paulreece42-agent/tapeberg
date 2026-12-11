@@ -301,7 +301,7 @@ func writeStagedToTapes(db *sql.DB, cfg Config, ch Changer, cache Cache, src Rep
 	written := int64(0)
 	for i, sf := range staged {
 		f := sf.file
-		p, err := repackWriteOne(db, cfg, cache, src.ID, src.Barcode, &f, sf, candIDs, target, batch)
+		tape, physical, err := repackWriteOne(db, cfg, cache, src.ID, src.Barcode, &f, sf, candIDs, target, batch)
 		if err != nil {
 			// Salvage what the barrier can still make durable before
 			// the abort; rows for flushed files were already moved.
@@ -311,7 +311,7 @@ func writeStagedToTapes(db *sql.DB, cfg Config, ch Changer, cache Cache, src Rep
 			target.sess.close()
 			return err
 		}
-		batch.add(repackPlacement{f: f, tape: p.tape, locator: sf.locator, physical: p.physical})
+		batch.add(repackPlacement{f: f, tape: tape, locator: sf.locator, physical: physical})
 		written += f.Size
 		logf(slog.LevelDebug, "worker: repack — %s write-out %d/%d: wrote file %d (%s)",
 			src.Barcode, i+1, len(staged), f.PhysicalFile, humanBytes(f.Size))
@@ -333,13 +333,6 @@ func writeStagedToTapes(db *sql.DB, cfg Config, ch Changer, cache Cache, src Rep
 	return target.sess.close()
 }
 
-// repackWriteResult is one file the session accepted: the tape it
-// landed on and the physical file position.
-type repackWriteResult struct {
-	tape     *Tape
-	physical int64
-}
-
 // repackWriteOne targets, mounts and writes ONE staged file into the
 // active tape session (mountForWrite barrier-flushes and closes a
 // session that belongs to another tape first). Targets exclude the
@@ -349,7 +342,7 @@ type repackWriteResult struct {
 // a sibling shard's tape. The staged bytes are re-hashed on the way
 // to the drive: a buffer object that decayed between phases aborts
 // the repack before the placement row moves.
-func repackWriteOne(db *sql.DB, cfg Config, cache Cache, srcTape int64, srcBarcode string, f *LiveTapeFile, sf stagedRepackFile, candIDs []int64, target *tapeWriteTarget, batch *writeBatch[repackPlacement]) (repackWriteResult, error) {
+func repackWriteOne(db *sql.DB, cfg Config, cache Cache, srcTape int64, srcBarcode string, f *LiveTapeFile, sf stagedRepackFile, candIDs []int64, target *tapeWriteTarget, batch *writeBatch[repackPlacement]) (*Tape, int64, error) {
 	exclude := append([]int64{srcTape}, candIDs...)
 	for try := 0; try < 8; try++ {
 		var tape *Tape
@@ -360,15 +353,15 @@ func repackWriteOne(db *sql.DB, cfg Config, cache Cache, srcTape int64, srcBarco
 			tape, err = pickTapeExcludingAny(db, cfg.Pool, f.Size, exclude, cfg.TapeFullFloorPct)
 		}
 		if err != nil {
-			return repackWriteResult{}, err
+			return nil, 0, err
 		}
 		if err := target.mountForWrite(tape.Barcode, "", batch.flush); err != nil {
-			return repackWriteResult{}, err
+			return nil, 0, err
 		}
 		logf(slog.LevelInfo, "worker: repack — %s file %d → tape %s", srcBarcode, f.PhysicalFile, tape.Barcode)
 		rc, err := cache.Get(context.Background(), sf.locator)
 		if err != nil {
-			return repackWriteResult{}, err
+			return nil, 0, err
 		}
 		h := sha256.New()
 		physical, werr := target.sess.write(io.TeeReader(rc, h))
@@ -380,24 +373,24 @@ func repackWriteOne(db *sql.DB, cfg Config, cache Cache, srcTape int64, srcBarco
 			// interrupted write is overwritten by nothing and the tape
 			// is never written again.
 			if ferr := batch.flush(); ferr != nil {
-				return repackWriteResult{}, ferr
+				return nil, 0, ferr
 			}
 			target.sess.close()
 			if err := markTapeFull(db, tape.ID); err != nil {
-				return repackWriteResult{}, err
+				return nil, 0, err
 			}
 			continue // target filled mid-write; retry the file elsewhere
 		}
 		if werr != nil {
-			return repackWriteResult{}, werr
+			return nil, 0, werr
 		}
 		if got := hex.EncodeToString(h.Sum(nil)); got != sf.sha {
-			return repackWriteResult{}, fmt.Errorf("file %d: staged bytes hash %s but %s got %s — buffer copy decayed",
+			return nil, 0, fmt.Errorf("file %d: staged bytes hash %s but %s got %s — buffer copy decayed",
 				f.PhysicalFile, sf.sha, tape.Barcode, got)
 		}
-		return repackWriteResult{tape: tape, physical: physical}, nil
+		return tape, physical, nil
 	}
-	return repackWriteResult{}, fmt.Errorf("ran out of target tapes")
+	return nil, 0, fmt.Errorf("ran out of target tapes")
 }
 
 // deleteStaged removes a tape's buffer entries after an abort. The

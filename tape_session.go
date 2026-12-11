@@ -82,28 +82,9 @@ func (s *tapeWriteSession) start(dev, barcode string) error {
 		return fmt.Errorf("tape session already active on %s", s.barcode)
 	}
 	s.used = true
-	if err := mtRetry(dev, 5, "eod"); err != nil {
-		return err
-	}
-	fn, err := tapeFileNumber(dev)
+	fn, err := tapeEODPosition(dev)
 	if err != nil {
 		return err
-	}
-	if fn < 0 {
-		// Same recovery as writeTapeFile: force movement to re-establish
-		// the position rather than guessing a physical file number.
-		if err := mtRetry(dev, 5, "rewind"); err != nil {
-			return err
-		}
-		if err := mtRetry(dev, 5, "eod"); err != nil {
-			return err
-		}
-		if fn, err = tapeFileNumber(dev); err != nil {
-			return err
-		}
-		if fn < 0 {
-			return fmt.Errorf("cannot determine tape position after rewind+eod (status reports file -1)")
-		}
 	}
 	out, err := os.OpenFile(dev, os.O_WRONLY, 0)
 	if err != nil {

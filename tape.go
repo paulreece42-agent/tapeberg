@@ -106,22 +106,20 @@ func tapeFileNumber(dev string) (int64, error) {
 // On EOM it returns ErrTapeFull and leaves the catalog untouched; any
 // partially written data has no filemark and is overwritten by the next
 // write (the tape is marked full by the caller).
+//
+// This is the single-file write primitive, used only by the EC shard
+// path (one shard per drive, written in parallel — the batched paths
+// go through tapeWriteSession instead). A per-file call re-positions
+// at EOD and re-opens the device, so bulk writers must not use it.
 func writeTapeFile(dev, bc, src string) (int64, error) {
 	in, err := os.Open(src)
 	if err != nil {
 		return 0, err
 	}
 	defer in.Close()
-	return writeTapeFileStream(dev, bc, in)
-}
-
-// writeTapeFileStream is writeTapeFile streaming from an arbitrary
-// reader — the repack write-out feeds staged buffer bytes straight to
-// the drive without a full-size temp copy.
-func writeTapeFileStream(dev, bc string, r io.Reader) (int64, error) {
 	start := time.Now()
 	logf(slog.LevelInfo, "tape %s: writing file at EOD", bc)
-	cr := &countingReader{r: r}
+	cr := &countingReader{r: in}
 	physical, err := writeTapeFileStreamAt(dev, cr)
 	if err != nil {
 		return 0, err
@@ -130,8 +128,14 @@ func writeTapeFileStream(dev, bc string, r io.Reader) (int64, error) {
 	return physical, nil
 }
 
-// writeTapeFileStreamAt is the unlogged core of writeTapeFileStream.
-func writeTapeFileStreamAt(dev string, r io.Reader) (int64, error) {
+// tapeEODPosition positions the drive at end-of-data and returns the
+// physical file number the head sits at (st numbers the file the head
+// is IN, 0-based — the next write lands at fn+1). st reports -1 when
+// no operation this open established the position (e.g. the drive was
+// already at EOD after a previous write): force movement (rewind+eod)
+// to re-establish, then re-probe — a wrong guess here poisons the
+// catalog. Shared by the single-file write path and tapeWriteSession.
+func tapeEODPosition(dev string) (int64, error) {
 	if err := mtRetry(dev, 5, "eod"); err != nil {
 		return 0, err
 	}
@@ -140,10 +144,6 @@ func writeTapeFileStreamAt(dev string, r io.Reader) (int64, error) {
 		return 0, err
 	}
 	if fn < 0 {
-		// Position unknown (st reports -1 when no operation this open
-		// established it — e.g. the drive was already at EOD after a
-		// previous write). Force movement to re-establish, then
-		// re-probe; a wrong guess here poisons the catalog.
 		if err := mtRetry(dev, 5, "rewind"); err != nil {
 			return 0, err
 		}
@@ -156,6 +156,15 @@ func writeTapeFileStreamAt(dev string, r io.Reader) (int64, error) {
 		if fn < 0 {
 			return 0, fmt.Errorf("cannot determine tape position after rewind+eod (status reports file -1)")
 		}
+	}
+	return fn, nil
+}
+
+// writeTapeFileStreamAt is the unlogged core of writeTapeFile.
+func writeTapeFileStreamAt(dev string, r io.Reader) (int64, error) {
+	fn, err := tapeEODPosition(dev)
+	if err != nil {
+		return 0, err
 	}
 	physical := fn + 1
 
