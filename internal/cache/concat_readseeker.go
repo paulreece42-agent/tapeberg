@@ -84,6 +84,14 @@ func NewConcatReadSeekerCacheFor(ctx context.Context, cacheFor func(string) Cach
 			out.Close()
 			return nil, fmt.Errorf("cache backend %s does not support ReaderAt", c.Kind())
 		}
+		// Non-file backends pay a network round-trip per ReadAt (minio
+		// Object.ReadAt issues a fresh Range GET), which turns a
+		// sequential download into one request per ServeContent copy
+		// buffer (32 KB) — see bufferedReadAt. Local files pread from
+		// page cache and don't need it.
+		if c.Kind() != "file" {
+			ra = newBufferedReadAt(rs, info.Size)
+		}
 		out.parts = append(out.parts, readSeekCloserAtImpl{Reader: rs, Seeker: rs, Closer: rs, ReaderAt: ra})
 		out.sizes = append(out.sizes, info.Size)
 	}
